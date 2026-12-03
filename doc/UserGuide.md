@@ -273,6 +273,7 @@ This means local client overrides always win for options/keys set locally, while
 |  | `--tools.warningBorderWidth` | `tools.warningBorderWidth` | float | Width of the warning border in screen pixels. Default is 5. |
 |  | `--log.appname` | `log.appname` | bool | Set true or false to include or exclude the called program name in log prefixes. |
 |  | `--no-log-appname` | `log.no-appname` | bool | Disable the called program name in log prefixes. |
+|  | `--log.plugins` | `log.plugins` | bool | Set `--log.plugins=true` to show directory scans, successful loads, details about rejected files, and verbose messages from plugins. Default is false. Plugin errors still appear by default when Qt recognizes the plugin. |
 
 The Config-File options of the form `section.keyword` specify the form
 ```

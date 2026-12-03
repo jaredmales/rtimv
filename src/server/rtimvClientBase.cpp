@@ -1765,6 +1765,7 @@ void rtimvClientBase::ImageReceived()
 
     if( hasImagePayload )
     {
+        receiveImageState( grpcImage );
         mtxL_postRecolor( ulock );
 
         ulock.unlock();
@@ -2481,6 +2482,42 @@ std::string rtimvClientBase::imageName( size_t n )
     }
 
     return m_imageNames[n];
+}
+
+rtimv::imageState rtimvClientBase::imageState() const
+{
+    auto state = m_imageState;
+    if( state.m_cube.m_planeCount == 0 )
+    {
+        for( size_t i = 0; i < state.m_sources.size() && i < m_imageNames.size(); ++i )
+        {
+            state.m_sources[i].m_key = m_imageNames[i];
+        }
+    }
+
+    if( state.m_cube.m_playbackFPS == 0 && state.m_cube.m_planeCount > 1 && m_cubeMode )
+    {
+        state.m_cube.m_playbackFPS = m_cubeFPS * m_cubeFPSMult;
+    }
+    return state;
+}
+
+void rtimvClientBase::receiveImageState( const remote_rtimv::Image &image )
+{
+    for( size_t i = 0; i < m_imageState.m_sources.size(); ++i )
+    {
+        if( i < static_cast<size_t>( image.image_sources_size() ) )
+        {
+            const auto &source = image.image_sources( static_cast<int>( i ) );
+            m_imageState.m_sources[i] = { source.key(), source.fits_path() };
+        }
+        else
+        {
+            m_imageState.m_sources[i] = { imageName( i ), {} };
+        }
+    }
+
+    m_imageState.m_cube = { m_nz, image.no(), image.cube_dir(), image.cube_playback_fps() };
 }
 
 uint32_t rtimvClientBase::imageNo( size_t n )

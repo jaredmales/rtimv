@@ -43,6 +43,8 @@ Each candidate plugin object is passed through `rtimvMainWindow::loadPlugin()`. 
 - detects which supported interfaces the plugin implements
 - sets plugin log context with `setLogContext()`
 - sets a plugin label with `setPluginName()`
+- passes the viewer's `log.plugins` setting to the plugin before attachment
+- connects the plugin to the viewer's image metadata provider
 - calls `attachDictionary()` when the plugin implements `rtimvDictionaryInterface`
 - calls `attachOverlay()` when the plugin implements `rtimvOverlayInterface`
 - registers optional plugin text overlays when `hasTextOverlay()` returns `true`
@@ -73,9 +75,40 @@ Useful inherited helpers include:
 - `setPluginName()`
 - `formatPluginLogMessage()`
 - `pluginLogInfo()`
+- `pluginLogVerbose()`
 - `pluginLogError()`
 
-These keep plugin log output consistent with the rest of `rtimv`.
+Use `pluginLogVerbose()` for routine startup messages such as `"not configured"`. Both `rtimv` and `rtimvClient`
+enable these messages with `--log.plugins=true` or `plugins=true` under `[log]` in the local config file.
+`pluginLogInfo()` and `pluginLogError()` always emit their messages.
+
+To migrate a plugin, change its routine startup calls from `pluginLogInfo()` to `pluginLogVerbose()` and rebuild
+against the updated headers. The existing Qt plugin interface IDs still apply.
+
+### Image sources and cube playback
+
+Dictionary and overlay plugins can call `imageState()` on the viewer thread, including from attachment and overlay
+callbacks. It returns a snapshot by value. Read it again when you need the current plane.
+
+```cpp
+const auto state = imageState();
+const auto &main = state.m_sources[rtimv::imageState::main];
+const auto &cube = state.m_cube;
+```
+
+- `m_sources` has slots `main`, `dark`, `mask`, and `satMask`. Each slot exposes `m_key` as configured and
+  `m_fitsPath` as an absolute file path for FITS. For a directory cube, `m_key` identifies the directory and
+  `m_fitsPath` identifies the file for the displayed plane. Unused slots and unavailable paths are empty.
+- `m_cube.m_planeCount` is zero until a frame has been displayed, one for a 2D image, and greater than one for a cube.
+  `m_plane` is the zero-based index of the displayed plane. A negative `m_direction` means backward playback.
+  `m_playbackFPS` is the scheduled playback rate including the speed multiplier, or zero when paused.
+- In `rtimvClient`, paths refer to files on the server. The snapshot updates with the accepted image reply and
+  reports server playback when active, otherwise the client cube controller's rate. With older servers, the client
+  can still report known keys and the displayed plane, while absolute FITS paths and server playback require an
+  updated server.
+
+The snapshot is empty on viewers without the image state provider. This API works with the existing dictionary and
+overlay interface IDs.
 
 ## Dictionary Plugins
 

@@ -1,3 +1,7 @@
+/** \file fitsDirectory.cpp
+ * \brief Read a directory of FITS files as an image cube.
+ */
+
 #include "fitsDirectory.hpp"
 
 #include <iostream>
@@ -21,6 +25,16 @@ int fitsDirectory::imageKey( const std::string &sn )
 std::string fitsDirectory::imageKey()
 {
     return m_dirPath;
+}
+
+std::string_view fitsDirectory::fitsPath() const
+{
+    if( !m_imageFound || !m_data || m_imageNo >= m_fileList.size() )
+    {
+        return {};
+    }
+
+    return m_fileList[m_imageNo];
 }
 
 std::string fitsDirectory::imageName()
@@ -302,7 +316,9 @@ void fitsDirectory::imConnect()
     m_imageFound = 0;
     m_imageUpdated = false;
 
-    mx::error_t errc = mx::ioutils::getFileNames( m_fileList, m_dirPath, "", "", ".fits" );
+    std::error_code error;
+    const auto directory = std::filesystem::absolute( m_dirPath, error );
+    mx::error_t errc = mx::ioutils::getFileNames( m_fileList, error ? m_dirPath : directory.string(), "", "", ".fits" );
 
     if( errc != mx::error_t::noerror )
     {

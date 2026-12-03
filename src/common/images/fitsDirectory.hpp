@@ -1,8 +1,5 @@
 /** \file fitsDirectory.hpp
  * \brief Declarations for the rtimvImage FITS management class fitsDirectory
- *
- * \author Jared R. Males (jaredmales@gmail.com)
- *
  */
 
 #ifndef rtimv_fitsDirectory_hpp
@@ -10,6 +7,7 @@
 
 #include <fitsio.h>
 #include <filesystem>
+#include <string_view>
 
 #include "../rtimvImage.hpp"
 
@@ -27,6 +25,7 @@ struct fitsDirectory : public rtimvImage
   protected:
     std::string m_dirPath; ///< The path to the directory containing fits images.
 
+    /// FITS files in playback order, resolved from the configured directory.
     std::vector<std::string> m_fileList;
 
     bool m_reported{ false }; ///< Switch to provide reporting errors only once.
@@ -72,8 +71,11 @@ struct fitsDirectory : public rtimvImage
      */
     int imageKey( const std::string &sn /**< [in] the new directory path*/ );
 
-    /// Get the curent image key, the full path the file.
+    /// Get the configured directory key.
     std::string imageKey();
+
+    /// Get the file path for the loaded directory plane, or an empty view before a plane is loaded.
+    std::string_view fitsPath() const;
 
     /// Get the image name derived from the key.
     /**

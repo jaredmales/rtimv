@@ -11,7 +11,9 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <numeric>
+#include <optional>
 
 #ifdef MXLIB_MILK
     #include "images/shmimImage.hpp"
@@ -680,14 +682,16 @@ void rtimvBase::loadConfig()
 
 void rtimvBase::processKeys( const std::vector<std::string> &shkeys )
 {
-    m_images.resize( 4, nullptr );
-    m_imageNames.resize( 4 );
+    m_images.resize( rtimv::imageState::sourceCount, nullptr );
+    m_imageNames.resize( rtimv::imageState::sourceCount );
+    std::array<rtimv::imageSource, rtimv::imageState::sourceCount> sources;
 
     for( size_t i = 0; i < m_images.size(); ++i )
     {
         if( shkeys.size() > i )
         {
             m_imageNames[i] = shkeys[i];
+            sources[i].m_key = shkeys[i];
 
             if( shkeys[i] != "" )
             {
@@ -722,6 +726,8 @@ void rtimvBase::processKeys( const std::vector<std::string> &shkeys )
 
                 if( isFits )
                 {
+                    std::error_code error;
+                    sources[i].m_fitsPath = std::filesystem::absolute( shkeys[i], error ).string();
                     fitsImage *fi = new fitsImage( &m_rawMutex );
                     m_images[i] = (rtimvImage *)fi;
                 }
@@ -768,6 +774,13 @@ void rtimvBase::processKeys( const std::vector<std::string> &shkeys )
                 m_images[i]->imageKey( shkeys[i] ); // Set the key
             }
         }
+    }
+
+    { // mutex scope
+        std::lock_guard<std::mutex> lock( m_imageStateMutex );
+        m_imageState.m_sources = std::move( sources );
+        m_imageState.m_cube.m_planeCount = 0;
+        m_imageState.m_cube.m_plane = 0;
     }
 
     // Turn on features if images exist:
@@ -881,6 +894,17 @@ std::string rtimvBase::imageName( size_t n )
     }
 
     return m_imageNames[n];
+}
+
+rtimv::imageState rtimvBase::imageState() const
+{
+    std::lock_guard<std::mutex> lock( m_imageStateMutex );
+    auto state = m_imageState;
+    if( state.m_cube.m_planeCount <= 1 )
+    {
+        state.m_cube.m_playbackFPS = 0;
+    }
+    return state;
 }
 
 uint32_t rtimvBase::imageNo( size_t n )
@@ -1006,8 +1030,6 @@ void rtimvBase::setCurrImageTimeout()
 
         m_cubeFPS = 0;
 
-        m_foundation->emit_cubeFPSUpdated( m_cubeFPS, m_desiredCubeFPS );
-
         currImageTimeout = m_imageTimeout;
     }
     else // it's a cube, cube mode is on, and FPS > 0
@@ -1053,9 +1075,13 @@ void rtimvBase::setCurrImageTimeout()
             m_cubeFPS = 0;
             m_foundation->m_cubeTimer.stop();
         }
-
-        m_foundation->emit_cubeFPSUpdated( m_cubeFPS, m_desiredCubeFPS );
     }
+
+    { // mutex scope
+        std::lock_guard<std::mutex> lock( m_imageStateMutex );
+        m_imageState.m_cube.m_playbackFPS = m_cubeFPS * m_cubeFPSMult;
+    }
+    m_foundation->emit_cubeFPSUpdated( m_cubeFPS, m_desiredCubeFPS );
 
     if( currImageTimeout == m_currImageTimeout ) // Don't interrupt if not needed
     {
@@ -1124,8 +1150,12 @@ void rtimvBase::cubeFPSMult( float mult )
 
 void rtimvBase::cubeDir( int dir )
 {
-    m_cubeDir = dir;
-    m_foundation->emit_cubeDirUpdated( m_cubeDir );
+    { // mutex scope
+        std::lock_guard<std::mutex> lock( m_imageStateMutex );
+        m_cubeDir = dir;
+        m_imageState.m_cube.m_direction = dir;
+    }
+    m_foundation->emit_cubeDirUpdated( dir );
 }
 
 int rtimvBase::cubeDir()
@@ -2390,6 +2420,9 @@ void rtimvBase::mtxUL_changeImdata( bool newdata )
 
     bool resized = false;
     bool resetZoom = false;
+    uint32_t planeCount = 0;
+    uint32_t plane = 0;
+    std::array<std::optional<std::string>, rtimv::imageState::sourceCount> directoryPaths;
 
     newdata = newdata || m_globalStatsRefresh;
 
@@ -2409,15 +2442,14 @@ void rtimvBase::mtxUL_changeImdata( bool newdata )
         }
 
         // Here we realize we need to resize
-        if( m_images[0]->nx() != m_nx || m_images[0]->ny() != m_ny || !m_qim )
+        resized = m_images[0]->nx() != m_nx || m_images[0]->ny() != m_ny || !m_qim;
+        if( resized || m_images[0]->nz() != m_nz )
         {
             RTIMV_DEBUG_BREADCRUMB
 
             mtxL_setImsize( m_images[0]->nx(), m_images[0]->ny(), m_images[0]->nz(), lock );
 
             RTIMV_DEBUG_BREADCRUMB
-
-            resized = true;
         }
 
         RTIMV_DEBUG_BREADCRUMB
@@ -2435,6 +2467,16 @@ void rtimvBase::mtxUL_changeImdata( bool newdata )
         if( m_nx != m_images[0]->nx() || m_ny != m_images[0]->ny() )
         {
             return;
+        }
+
+        planeCount = m_images[0]->nz();
+        plane = m_images[0]->imageNo();
+        for( size_t i = 0; i < directoryPaths.size() && i < m_images.size(); ++i )
+        {
+            if( auto *directory = dynamic_cast<fitsDirectory *>( m_images[i] ) )
+            {
+                directoryPaths[i].emplace( directory->fitsPath() );
+            }
         }
 
         RTIMV_DEBUG_BREADCRUMB
@@ -2615,6 +2657,20 @@ void rtimvBase::mtxUL_changeImdata( bool newdata )
         RTIMV_DEBUG_BREADCRUMB
 
         mtxL_recolorImpl();
+
+        if( newdata )
+        { // mutex scope
+            std::lock_guard<std::mutex> lock( m_imageStateMutex );
+            m_imageState.m_cube.m_planeCount = planeCount;
+            m_imageState.m_cube.m_plane = plane;
+            for( size_t i = 0; i < directoryPaths.size(); ++i )
+            {
+                if( directoryPaths[i] )
+                {
+                    m_imageState.m_sources[i].m_fitsPath = std::move( *directoryPaths[i] );
+                }
+            }
+        }
 
         RTIMV_DEBUG_BREADCRUMB
 

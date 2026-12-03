@@ -407,6 +407,13 @@ enum ImageStatus
     IMAGE_STATUS_ERROR = 4;
 }
 
+// Configured source and optional FITS file path on the server.
+message ImageSource
+{
+    string key = 1;
+    string fits_path = 2;
+}
+
 message Image
 {
     ImageStatus status = 1;
@@ -485,6 +492,12 @@ message Image
 
     // The requested adaptive fill with opaque alpha (0xFFRRGGBB), or zero when unavailable.
     fixed32 adaptive_mask_color = 211;
+
+    // In order: main image, dark, mask, saturation mask. Unused slots are empty messages.
+    repeated ImageSource image_sources = 212;
+
+    // Server's scheduled cube playback rate, including the speed multiplier. Zero when paused.
+    float cube_playback_fps = 213;
 }
 
 message GlobalStatsRequest

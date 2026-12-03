@@ -76,9 +76,10 @@ class rtimvControlPanel;
 #define RTIMV_DEBUG_BREADCRUMB
 
 /// Image viewer, graphics scene owner, and optional plugin host.
-class rtimvMainWindow : public QWidget, public RTIMV_BASE
+class rtimvMainWindow : public QWidget, public RTIMV_BASE, public rtimvImageStateProvider
 {
     Q_OBJECT
+    Q_INTERFACES( rtimvImageStateProvider )
 
   public:
     /// Construct and configure the image viewer and its plugin host.
@@ -95,6 +96,9 @@ class rtimvMainWindow : public QWidget, public RTIMV_BASE
 
     /// Load configured display and plugin settings.
     virtual void loadConfig();
+
+    /// Return the backend's source and cube metadata on the viewer thread.
+    rtimv::imageState imageState() const override;
 
   public slots:
     /// Show a normal transient message using the existing status box.
@@ -1236,6 +1240,9 @@ class rtimvMainWindow : public QWidget, public RTIMV_BASE
      *@{
      */
   protected:
+    /// Whether to log routine plugin discovery and loading diagnostics.
+    bool m_logPlugins{ false };
+
     /// Plugin paths discovered during startup.
     QStringList m_pluginFileNames;
 
