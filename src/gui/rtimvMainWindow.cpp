@@ -633,6 +633,11 @@ void rtimvMainWindow::loadConfig()
     }
 }
 
+rtimv::imageState rtimvMainWindow::imageState() const
+{
+    return RTIMV_BASE::imageState();
+}
+
 void rtimvMainWindow::onConnect()
 {
     squareDown();
@@ -4434,6 +4439,7 @@ int rtimvMainWindow::loadPlugin( QObject *plugin )
         ri->setLogContext( m_calledName, m_logAppName, logImage0() );
         ri->setPluginName( plugin->metaObject()->className() );
         ri->setPluginLogVerbose( m_logPlugins );
+        ri->setImageStateProvider( this );
     }
 
     if( rdi )

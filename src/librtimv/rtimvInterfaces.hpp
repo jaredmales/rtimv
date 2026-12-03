@@ -14,6 +14,8 @@
 #include <QtPlugin>
 #include <QGraphicsScene>
 #include <QKeyEvent>
+#include <QPointer>
+#include <QThread>
 #include <QVariant>
 
 #include "rtimvDictionary.hpp"
@@ -27,6 +29,7 @@
 #include <mx/app/application.hpp>
 
 #include "rtimvLog.hpp"
+#include "rtimvImageState.hpp"
 
 /// The rtimv namespace
 /**
@@ -58,6 +61,21 @@ enum class warningLevel
 };
 } // namespace rtimv
 
+/// Optional viewer interface for querying displayed image metadata on the GUI thread.
+class rtimvImageStateProvider
+{
+  public:
+    /// Destroy the provider interface.
+    virtual ~rtimvImageStateProvider() = default;
+
+    /// Return the current source and cube metadata without requesting a new frame.
+    virtual rtimv::imageState imageState() const = 0;
+};
+
+#define rtimvImageStateProvider_iid "rtimv.imageStateProvider/1.0"
+
+Q_DECLARE_INTERFACE( rtimvImageStateProvider, rtimvImageStateProvider_iid )
+
 /// The base plugin class type
 /** All supported plugins inherit from this
  *
@@ -67,6 +85,9 @@ class rtimvInterface : public QObject
   private:
     /// Qt property carrying the viewer's verbose logging setting without changing the plugin object layout.
     static constexpr char m_logVerboseProperty[] = "rtimv.log.plugins";
+
+    /// Qt property holding a weak reference to the viewer that supplies image state.
+    static constexpr char m_imageStateProviderProperty[] = "rtimv.imageStateProvider";
 
   protected:
     /// Program called-name used in standardized plugin log prefixes.
@@ -84,6 +105,31 @@ class rtimvInterface : public QObject
   public:
     /// Destroy the plugin interface.
     virtual ~rtimvInterface() = default;
+
+    /// Bind the viewer's optional image state provider before plugin attachment.
+    void setImageStateProvider( QObject *provider /**< [in] Viewer implementing rtimvImageStateProvider. */ )
+    {
+        setProperty( m_imageStateProviderProperty, QVariant::fromValue( QPointer<QObject>( provider ) ) );
+    }
+
+    /// Read image keys, absolute FITS paths, and cube state on the viewer thread.
+    /** Returns an empty snapshot off the viewer thread or if the provider is unavailable. */
+    rtimv::imageState imageState() const
+    {
+        if( QThread::currentThread() != thread() )
+        {
+            return {};
+        }
+
+        const auto viewer = property( m_imageStateProviderProperty ).value<QPointer<QObject>>();
+        if( !viewer || QThread::currentThread() != viewer->thread() )
+        {
+            return {};
+        }
+
+        const auto *provider = qobject_cast<rtimvImageStateProvider *>( viewer.data() );
+        return provider ? provider->imageState() : rtimv::imageState{};
+    }
 
     /// Get the information about this plugin for user display
     /** The first entry should start with the plugin name and type, e.g.:

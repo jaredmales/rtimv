@@ -22,6 +22,7 @@
 #include "rtimvColor.hpp"
 #include "rtimvFilters.hpp"
 #include "rtimvGlobalStats.hpp"
+#include "rtimvImageState.hpp"
 #include "rtimvScaleConfig.hpp"
 
 #include "rtimvBaseObject.hpp"
@@ -277,6 +278,20 @@ class rtimvBase : public mx::app::application
 
     ///@}
 
+  protected:
+    /** @name Image Status - Data
+     * @{
+     */
+
+    /// Protects the metadata snapshot independently of the raw and calibrated image mutexes.
+    mutable std::mutex m_imageStateMutex;
+
+    /// Configured sources and metadata captured for the most recently rendered pixels.
+    rtimv::imageState m_imageState;
+
+    ///@}
+
+  public:
     /** @name Image Status
      * @{
      */
@@ -331,6 +346,9 @@ class rtimvBase : public mx::app::application
      * \returns an empty string if not valid
      */
     std::string imageName( size_t n /**< [in] the image number */ );
+
+    /// Return the configured sources and the metadata for the displayed image.
+    rtimv::imageState imageState() const;
 
     /// Get the cube image number
     /**

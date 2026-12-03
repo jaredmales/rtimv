@@ -23,6 +23,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -76,6 +77,9 @@ class TestWindow : public rtimvMainWindow
     /// Expose the cached color mode to simulate an image received before a mode change.
     using RTIMV_BASE::m_colormode;
 
+    /// Attach a test plugin through the same path as dynamically loaded plugins.
+    using rtimvMainWindow::loadPlugin;
+
     /// Expose the statistics box for simulating scene selection notifications.
     using rtimvMainWindow::m_statsBox;
 
@@ -90,6 +94,34 @@ class TestWindow : public rtimvMainWindow
 
     /// Return the visible warning border's outline in scene coordinates without refreshing its geometry.
     QRectF warningBorderSceneRect() const;
+};
+
+/// Dictionary plugin that reads viewer metadata during attachment and subsequent frames.
+class ImageStatePlugin : public rtimvDictionaryInterface
+{
+    Q_OBJECT
+    Q_INTERFACES( rtimvDictionaryInterface )
+
+  public:
+    /// Snapshot supplied before the first frame was processed.
+    rtimv::imageState m_attachmentState;
+
+    /// Capture the source metadata already available at attachment.
+    int attachDictionary( dictionaryT *dictionary,         /**< [in] Shared dictionary. */
+                          mx::app::appConfigurator &config /**< [in] Viewer configuration. */
+                          ) override
+    {
+        static_cast<void>( dictionary );
+        static_cast<void>( config );
+        m_attachmentState = imageState();
+        return 0;
+    }
+
+    /// Return this plugin's info overlay lines.
+    std::vector<std::string> info() override
+    {
+        return {};
+    }
 };
 
 QRectF TestWindow::warningBorderSceneRect() const
@@ -957,6 +989,116 @@ void checkStartup( std::vector<std::string> args,         /**< [in] viewer argum
     require( pixel == ( applyMask ? 0 : 31 ), "configured masking did not affect the processed pixels correctly" );
 }
 
+/// Check image key and plane metadata through a plugin bound to a real viewer.
+void checkImageState( std::vector<std::string> args, /**< [in] Viewer arguments. */
+                      const QTemporaryDir &directory /**< [in] FITS fixture directory. */
+)
+{
+    using rtimv::imageState;
+    const std::filesystem::path fixtureDir = directory.path().toStdString();
+#ifdef RTIMV_GRPC
+    // Relative keys resolve on the server, which runs in the fixture directory.
+    const auto sourceDir = fixtureDir;
+#else
+    const auto sourceDir = std::filesystem::current_path();
+#endif
+    const auto key = [&]( const std::filesystem::path &path ) { return path.lexically_relative( sourceDir ).string(); };
+
+    const auto cube = fixtureDir / "cube.fits";
+    const auto dark = fixtureDir / "dark.fits";
+    const auto mask = fixtureDir / "mask.fits";
+    const auto sat = fixtureDir / "sat.fits";
+    const auto frames = fixtureDir / "frames";
+    std::filesystem::create_directory( frames );
+
+    mx::fits::fitsFile<float> fits;
+    std::vector<float> pixels( 32 * 32 * 3, 1 );
+    std::fill( pixels.begin() + 32 * 32 * 2, pixels.end(), 3 );
+    fits.write( cube.string(), pixels.data(), 32, 32, 3 );
+    fits.write( dark.string(), pixels.data(), 32, 32, 1 );
+    fits.write( sat.string(), pixels.data(), 32, 32, 1 );
+    fits.write( ( frames / "a.fits" ).string(), pixels.data(), 32, 32, 1 );
+    fits.write( ( frames / "b.fits" ).string(), pixels.data(), 32, 32, 1 );
+
+    args[1] = "--image.key=" + key( cube );
+    args[2] = "--mask.key=" + key( mask );
+    args.push_back( "--dark.key=" + key( dark ) );
+    args.push_back( "--satMask.key=" + key( sat ) );
+
+    ImageStatePlugin plugin;
+    for( const auto &mainPath : { cube, frames } )
+    {
+        const bool isDirectory = mainPath == frames;
+        const auto mainKey = key( mainPath ) + ( isDirectory ? "/" : "" );
+        args[1] = "--image.key=" + mainKey;
+        std::vector<char *> pointers;
+        for( auto &arg : args )
+        {
+            pointers.push_back( arg.data() );
+        }
+        pointers.push_back( nullptr );
+        TestWindow window( static_cast<int>( args.size() ), pointers.data() );
+        require( window.loadPlugin( &plugin ) == 0, "image state plugin did not attach" );
+        require( plugin.m_attachmentState.m_sources[imageState::main].m_key == mainKey &&
+                     plugin.m_attachmentState.m_cube.m_planeCount == 0,
+                 "plugin did not receive image keys before its first frame" );
+
+        const uint32_t planeCount = isDirectory ? 2 : 3;
+        require( waitUntil( [&]() { return plugin.imageState().m_cube.m_planeCount == planeCount; } ),
+                 "plugin did not receive the displayed cube depth" );
+        const auto state = plugin.imageState();
+        const std::array<std::filesystem::path, 4> paths{ mainPath, dark, mask, sat };
+        for( size_t i = 0; i < paths.size(); ++i )
+        {
+            const auto &source = state.m_sources[i];
+            const bool directoryKey = i == imageState::main && isDirectory;
+            require( source.m_key == key( paths[i] ) + ( directoryKey ? "/" : "" ), "wrong plugin image key" );
+            const auto expected =
+                directoryKey ? frames / ( state.m_cube.m_plane == 0 ? "a.fits" : "b.fits" ) : paths[i];
+            require( std::filesystem::path( source.m_fitsPath ).is_absolute() &&
+                         std::filesystem::equivalent( source.m_fitsPath, expected ),
+                     "plugin FITS path did not identify the displayed file" );
+        }
+
+        if( isDirectory )
+        {
+            require( waitUntil( [&]() { return plugin.imageState().m_cube.m_plane != state.m_cube.m_plane; } ),
+                     "directory cube did not advance" );
+            const auto next = plugin.imageState();
+            const auto expected = frames / ( next.m_cube.m_plane == 0 ? "a.fits" : "b.fits" );
+            require( std::filesystem::equivalent( next.m_sources[imageState::main].m_fitsPath, expected ),
+                     "directory path did not advance with its displayed plane" );
+            require( next.m_cube.m_playbackFPS > 0, "directory cube playback was reported paused" );
+        }
+        else
+        {
+            require( state.m_cube.m_plane == 0 && state.m_cube.m_playbackFPS == 0,
+                     "FITS cube did not start paused on its first plane" );
+            window.cubeFrame( 2 );
+            require( plugin.imageState().m_cube.m_plane == 0, "plugin reported a requested plane before rendering" );
+            require( waitUntil( [&]() { return plugin.imageState().m_cube.m_plane == 2; } ),
+                     "plugin did not report the newly displayed plane" );
+            require( window.maxImageData() == 2, "plugin plane did not match the processed pixels" );
+            window.cubeDir( -1 );
+            require( waitUntil( [&]() { return plugin.imageState().m_cube.m_direction == -1; } ),
+                     "plugin did not report direction changes while paused" );
+            window.cubeMode( true );
+            require( plugin.imageState().m_cube.m_playbackFPS > 0, "plugin did not report live cube playback" );
+            window.cubeMode( false );
+            require( plugin.imageState().m_cube.m_playbackFPS == 0, "plugin did not report paused cube playback" );
+
+            const auto replacement = fixtureDir / "replacement.fits";
+            fits.write( replacement.string(), pixels.data(), 32, 32, 1 );
+            std::filesystem::rename( replacement, cube );
+            require( waitUntil( [&]() { return plugin.imageState().m_cube.m_planeCount == 1; } ),
+                     "plugin did not receive the replacement image's depth" );
+            require( plugin.imageState().m_cube.m_plane == 0, "replacement image retained the old cube plane" );
+        }
+    }
+
+    require( plugin.imageState().m_cube.m_planeCount == 0, "plugin retained image state after viewer destruction" );
+}
+
 } // namespace
 
 /// Exercise the real GUI with local or remote processing.
@@ -990,6 +1132,7 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
         const bool viewportTests = qEnvironmentVariableIsSet( "RTIMV_TEST_VIEWPORT_BOUNDS" );
         const bool mouseCenterTests = qEnvironmentVariableIsSet( "RTIMV_TEST_MOUSE_CENTER" );
         const bool colorBoxTests = qEnvironmentVariableIsSet( "RTIMV_TEST_COLOR_BOX" );
+        const bool imageStateTests = qEnvironmentVariableIsSet( "RTIMV_TEST_IMAGE_STATE" );
         const QString valueDisplayPlugin = qEnvironmentVariable( "RTIMV_TEST_VALUE_DISPLAY_PLUGIN" );
         float defaultScaleMin = 0;
 #ifdef RTIMV_GRPC
@@ -1013,12 +1156,20 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
             serverArgs.push_back( "--scale.max=100" );
             defaultScaleMin = -4e-7f;
         }
+        if( imageStateTests )
+        {
+            serverProcess.setWorkingDirectory( directory.path() );
+        }
         serverProcess.start( argv[1], serverArgs );
         require( serverProcess.waitForStarted(), "could not start rtimvServer" );
         args.push_back( "--server=127.0.0.1" );
         args.push_back( "--port=" + std::to_string( port ) );
 #endif
-        if( !valueDisplayPlugin.isEmpty() )
+        if( imageStateTests )
+        {
+            checkImageState( args, directory );
+        }
+        else if( !valueDisplayPlugin.isEmpty() )
         {
             checkValueDisplay( args, valueDisplayPlugin );
         }
@@ -1272,3 +1423,5 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
     }
     return result;
 }
+
+#include "rtimvGlobalStats_gui_test.moc"

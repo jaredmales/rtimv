@@ -55,6 +55,9 @@ set_tests_properties(rtimvMouseCenter_gui PROPERTIES
 add_test(NAME rtimvColorBox_gui COMMAND rtimvGlobalStatsGuiTest)
 set_tests_properties(rtimvColorBox_gui PROPERTIES
                      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;RTIMV_TEST_COLOR_BOX=1" TIMEOUT 30)
+add_test(NAME rtimvImageState_gui COMMAND rtimvGlobalStatsGuiTest)
+set_tests_properties(rtimvImageState_gui PROPERTIES
+                     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;RTIMV_TEST_IMAGE_STATE=1" TIMEOUT 30)
 
 if(NOT (Protobuf_FOUND AND GRPCPP_FOUND))
     return()
@@ -111,6 +114,9 @@ set_tests_properties(rtimvMouseCenter_clientGui PROPERTIES
 add_test(NAME rtimvColorBox_clientGui COMMAND rtimvGlobalStatsClientGuiTest $<TARGET_FILE:rtimvServer>)
 set_tests_properties(rtimvColorBox_clientGui PROPERTIES
                      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;RTIMV_TEST_COLOR_BOX=1" TIMEOUT 45)
+add_test(NAME rtimvImageState_clientGui COMMAND rtimvGlobalStatsClientGuiTest $<TARGET_FILE:rtimvServer>)
+set_tests_properties(rtimvImageState_clientGui PROPERTIES
+                     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;RTIMV_TEST_IMAGE_STATE=1" TIMEOUT 45)
 
 add_executable(rtimvClientBaseAsyncRaceTest client/rtimvClientBase_async_race_test.cpp)
 add_executable(rtimvClientBaseGlobalStatsTest client/rtimvClientBase_globalStats_test.cpp)

@@ -116,6 +116,8 @@ rtimvServerThread::rtimvServerThread( const std::string &uri,
              this,
              &rtimvServerThread::markResponseDirty,
              Qt::DirectConnection );
+    connect( m_foundation, &rtimvBaseObject::cubeDirUpdated, this, &rtimvServerThread::markResponseDirty );
+    connect( m_foundation, &rtimvBaseObject::cubeFPSUpdated, this, &rtimvServerThread::markResponseDirty );
 
     lastRequest( -1 ); // set to now
 
@@ -582,10 +584,18 @@ void rtimvServerThread::populateImageReply( remote_rtimv::Image *reply )
         return;
     }
 
+    const auto state = imageState();
+    for( const auto &source : state.m_sources )
+    {
+        auto *sourceReply = reply->add_image_sources();
+        sourceReply->set_key( source.m_key );
+        sourceReply->set_fits_path( source.m_fitsPath );
+    }
+
     reply->set_nx( nx() );
     reply->set_ny( ny() );
-    reply->set_nz( nz() );
-    reply->set_no( imageNo( 0 ) );
+    reply->set_nz( state.m_cube.m_planeCount );
+    reply->set_no( state.m_cube.m_plane );
 
     reply->set_atime( imageTime() );
     reply->set_fps( fpsEst() );
@@ -609,7 +619,8 @@ void rtimvServerThread::populateImageReply( remote_rtimv::Image *reply )
     reply->set_apply_sat_mask( applySatMask() );
 
     reply->set_image_timeout( imageTimeout() );
-    reply->set_cube_dir( cubeDir() );
+    reply->set_cube_dir( state.m_cube.m_direction );
+    reply->set_cube_playback_fps( state.m_cube.m_playbackFPS );
     reply->set_quality( quality() );
 
     reply->set_hp_filter( rtimv::hpFilter2grpc( hpFilter() ) );

@@ -107,6 +107,7 @@ SET_TARGET_PROPERTIES(rtimv-static PROPERTIES OUTPUT_NAME rtimv CLEAN_DIRECT_OUT
 install (FILES src/librtimv/rtimvCommandInterface.hpp
                src/librtimv/rtimvDictionary.hpp
                src/librtimv/rtimvInterfaces.hpp
+               src/common/rtimvImageState.hpp
                src/common/rtimvLog.hpp
                src/librtimv/rtimvGraphicsView.hpp
                src/librtimv/StretchGraphicsItem.hpp

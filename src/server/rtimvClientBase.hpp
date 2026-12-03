@@ -30,6 +30,7 @@
 #include "rtimvColor.hpp"
 #include "rtimvFilters.hpp"
 #include "rtimvGlobalStats.hpp"
+#include "rtimvImageState.hpp"
 
 #include <grpcpp/grpcpp.h>
 
@@ -541,6 +542,9 @@ class rtimvClientBase : public mx::app::application
     /// Process a received image
     void ImageReceived();
 
+    /// Cache source and cube metadata from a successfully decoded frame on the UI thread.
+    void receiveImageState( const remote_rtimv::Image &image /**< [in] Reply containing the displayed frame. */ );
+
   protected:
     /// Send the queued color-mode change with m_connectedMutex and m_asyncRpcMutex held.
     void mtxL_dispatchColorModeRequest();
@@ -601,6 +605,9 @@ class rtimvClientBase : public mx::app::application
      * - 3 is the saturation mask which (optionally) denotes which pixels to turn the saturation color.
      */
     std::vector<std::string> m_imageNames;
+
+    /// Source and cube metadata from the most recently rendered server frame, owned by the UI thread.
+    rtimv::imageState m_imageState;
 
     float m_fpsEst;
 
@@ -693,6 +700,9 @@ class rtimvClientBase : public mx::app::application
      * \returns an empty string if not valid
      */
     std::string imageName( size_t n /**< [in] the image number */ );
+
+    /// Return the configured sources and the metadata for the displayed image on the UI thread.
+    rtimv::imageState imageState() const;
 
     /// Get the cube image number
     /**

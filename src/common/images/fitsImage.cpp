@@ -1,5 +1,10 @@
+/** \file fitsImage.cpp
+ * \brief Read and display FITS images and cubes.
+ */
+
 #include "fitsImage.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <mx/ioutils/fileUtils.hpp>
 #include <unistd.h>
@@ -262,7 +267,6 @@ int fitsImage::readImage()
         if( m_data )
             delete[] m_data;
         m_data = new char[naxes[0] * naxes[1] * nz * sizeof( float )];
-        m_currData = m_data;
     }
 
     // always set in case of a reformat
@@ -330,6 +334,11 @@ int fitsImage::readImage()
     }
 
     m_reported = 0;
+
+    // Keep the displayed and requested planes in range after a file replacement.
+    m_imageNo = std::min( m_imageNo, m_nz - 1 );
+    m_nextImageNo = std::min( m_nextImageNo, m_nz - 1 );
+    m_currData = m_data + ( m_imageNo * m_nx * m_ny * sizeof( float ) );
 
     return 0;
 }
