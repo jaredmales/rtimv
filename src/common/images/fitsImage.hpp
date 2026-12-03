@@ -1,8 +1,5 @@
 /** \file fitsImage.hpp
  * \brief Declarations for the rtimvImage FITS management class fitsImage
- *
- * \author Jared R. Males (jaredmales@gmail.com)
- *
  */
 
 #ifndef rtimv_fitsImage_hpp
@@ -10,6 +7,7 @@
 
 #include <fitsio.h>
 #include <filesystem>
+#include <memory>
 
 #include "../rtimvImage.hpp"
 
@@ -50,9 +48,9 @@ struct fitsImage : public rtimvImage
 
     size_t m_typeSize{ sizeof( float ) }; ///< Native source bytes per pixel as stored in the FITS file.
 
-    char *m_data{ nullptr }; ///< Pointer to the image data
+    std::unique_ptr<float[]> m_data; ///< Owns the pixels for all planes of the loaded FITS image.
 
-    char *m_currData{ nullptr }; ///< Pointer to the image data
+    float *m_currData{ nullptr }; ///< Points into m_data at the first pixel of the displayed plane.
 
     QTimer m_timer; ///< When this times out we check for a new image.
 
@@ -63,10 +61,11 @@ struct fitsImage : public rtimvImage
     int m_age_counter{ 0 };
 
   public:
+    /// Require callers to supply the image-access mutex.
     fitsImage() = delete;
 
     /// Only c'tor
-    fitsImage( std::mutex *mut );
+    fitsImage( std::mutex *mut /**< [in] Mutex protecting image access. */ );
 
     /// Set the image key to a path to a fits file.
     /**
@@ -205,16 +204,18 @@ struct fitsImage : public rtimvImage
         return m_fpsEst;
     }
 
-    void update_fps(); ///< Update the f.p.s. estimate from the current timestamp and frame numbers.
+    /// Update the f.p.s. estimate for this source.
+    void update_fps();
 
     float ( *pixget )( void *, size_t ){ nullptr }; ///< Pointer to a function to extract the image data as a float.
 
   public:
-    float pixel( size_t n );
+    float pixel( size_t n /**< [in] Linear index in the displayed plane. */ );
 
     /// Get the native source bytes per pixel.
     size_t bytesPerPixel();
 
+    /// Report the dimensions and path of the FITS image.
     virtual std::vector<std::string> info();
 };
 

@@ -3,11 +3,53 @@
  */
 
 #include "fitsImage.hpp"
+#include "fitsImageDimensions.hpp"
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
+#include <new>
+#include <utility>
 #include <mx/ioutils/fileUtils.hpp>
 #include <unistd.h>
+
+rtimv::fitsImageDimensions rtimv::readFitsImageDimensions( fitsfile *file, int axisCount, bool firstPlane, int &status )
+{
+    fitsImageDimensions result;
+    if( axisCount < 2 || axisCount > static_cast<int>( result.m_lastPixel.size() ) )
+    {
+        return {};
+    }
+
+    fits_get_img_size( file, axisCount, result.m_lastPixel.data(), &status );
+    const auto [width, height, planes] = result.m_lastPixel;
+    if( status || width <= 0 || height <= 0 || planes <= 0 || !std::in_range<int>( width ) ||
+        !std::in_range<int>( height ) || !std::in_range<uint32_t>( planes ) )
+    {
+        return {};
+    }
+
+    const auto framePixels = static_cast<uint64_t>( width ) * height;
+    // Qt dimensions and the per-frame processing code use signed int indices.
+    if( framePixels > static_cast<uint64_t>( std::numeric_limits<int>::max() ) )
+    {
+        return {};
+    }
+
+    if( firstPlane )
+    {
+        result.m_lastPixel[2] = 1;
+    }
+
+    const uint64_t pixels = framePixels * result.m_lastPixel[2];
+    if( pixels > static_cast<uint64_t>( std::numeric_limits<std::ptrdiff_t>::max() ) / sizeof( float ) )
+    {
+        return {};
+    }
+
+    result.m_pixelCount = static_cast<size_t>( pixels );
+    return result;
+}
 
 fitsImage::fitsImage( std::mutex *mut ) : rtimvImage( mut )
 {
@@ -225,12 +267,8 @@ int fitsImage::readImage()
         return -1;
     }
 
-    m_typeSize = typeSize;
-
-    long *naxes = new long[naxis];
-
-    fits_get_img_size( fptr, naxis, naxes, &fstatus );
-    if( fstatus )
+    auto dimensions = rtimv::readFitsImageDimensions( fptr, naxis, false, fstatus );
+    if( dimensions.m_pixelCount == 0 )
     {
         if( m_reported == m_reportThresh )
         {
@@ -241,60 +279,32 @@ int fitsImage::readImage()
         fstatus = 0;
         fits_close_file( fptr, &fstatus );
 
-        delete[] naxes;
         return -1;
     }
 
-    long nz;
-    if( naxis > 2 )
+    std::unique_ptr<float[]> replacement;
+    if( !m_data || static_cast<size_t>( m_nx ) * m_ny * m_nz != dimensions.m_pixelCount )
     {
-        nz = naxes[2];
-
-        if( nz < 1 )
+        replacement.reset( new( std::nothrow ) float[dimensions.m_pixelCount] );
+        if( !replacement )
         {
-            nz = 1;
+            fits_close_file( fptr, &fstatus );
+            return -1;
         }
     }
-    else
-    {
-        nz = 1;
-    }
 
-    // resize the array if needed, which could be a reformat
-    if( m_data == nullptr || m_nx * m_ny * m_nz != naxes[0] * naxes[1] * nz )
-    {
-        // If here and m_data is not null, then it is already allocated with new.
-        if( m_data )
-            delete[] m_data;
-        m_data = new char[naxes[0] * naxes[1] * nz * sizeof( float )];
-    }
-
-    // always set in case of a reformat
-    m_nx = naxes[0];
-    m_ny = naxes[1];
-    m_nz = nz;
-
-    long fpix[3];
-    long lpix[3];
-    long inc[3];
-
-    fpix[0] = 1;
-    fpix[1] = 1;
-    fpix[2] = 1;
-
-    lpix[0] = naxes[0];
-    lpix[1] = naxes[1];
-    lpix[2] = nz;
-
-    inc[0] = 1;
-    inc[1] = 1;
-    inc[2] = 1;
-
-    delete[] naxes;
-
+    long fpix[]{ 1, 1, 1 };
+    long inc[]{ 1, 1, 1 };
     int anynul;
-
-    fits_read_subset( fptr, TFLOAT, fpix, lpix, inc, 0, (void *)m_data, &anynul, &fstatus );
+    fits_read_subset( fptr,
+                      TFLOAT,
+                      fpix,
+                      dimensions.m_lastPixel.data(),
+                      inc,
+                      nullptr,
+                      replacement ? replacement.get() : m_data.get(),
+                      &anynul,
+                      &fstatus );
 
     if( fstatus )
     {
@@ -310,8 +320,6 @@ int fitsImage::readImage()
         return -1;
     }
 
-    this->pixget = getPixPointer<IMAGESTRUCT_FLOAT>();
-
     fits_close_file( fptr, &fstatus );
 
     if( fstatus )
@@ -321,9 +329,6 @@ int fitsImage::readImage()
             std::cerr << "rtimv: error closing file " << m_imagePath << "\n";
         }
         ++m_reported;
-
-        fstatus = 0;
-        fits_close_file( fptr, &fstatus );
 
         return -1;
     }
@@ -335,10 +340,20 @@ int fitsImage::readImage()
 
     m_reported = 0;
 
+    if( replacement )
+    {
+        m_data = std::move( replacement );
+    }
+    m_nx = static_cast<uint32_t>( dimensions.m_lastPixel[0] );
+    m_ny = static_cast<uint32_t>( dimensions.m_lastPixel[1] );
+    m_nz = static_cast<uint32_t>( dimensions.m_lastPixel[2] );
+    m_typeSize = typeSize;
+    pixget = getPixPointer<IMAGESTRUCT_FLOAT>();
+
     // Keep the displayed and requested planes in range after a file replacement.
     m_imageNo = std::min( m_imageNo, m_nz - 1 );
     m_nextImageNo = std::min( m_nextImageNo, m_nz - 1 );
-    m_currData = m_data + ( m_imageNo * m_nx * m_ny * sizeof( float ) );
+    m_currData = m_data.get() + static_cast<size_t>( m_imageNo ) * m_nx * m_ny;
 
     return 0;
 }
@@ -387,8 +402,13 @@ int fitsImage::update()
 
     if( m_nextImageNo != m_imageNo )
     {
+        if( m_nextImageNo >= m_nz )
+        {
+            m_nextImageNo = m_imageNo;
+            return RTIMVIMAGE_NOUPDATE;
+        }
         m_imageNo = m_nextImageNo;
-        m_currData = m_data + ( m_imageNo * m_nx * m_ny * sizeof( float ) );
+        m_currData = m_data.get() + static_cast<size_t>( m_imageNo ) * m_nx * m_ny;
         return RTIMVIMAGE_IMUPDATE;
     }
 
@@ -397,12 +417,8 @@ int fitsImage::update()
 
 void fitsImage::detach()
 {
-    if( m_data )
-    {
-        delete[] m_data;
-        m_data = nullptr;
-        m_currData = nullptr;
-    }
+    m_data.reset();
+    m_currData = nullptr;
 
     m_imageFound = 0;
 

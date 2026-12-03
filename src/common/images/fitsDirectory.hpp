@@ -7,6 +7,7 @@
 
 #include <fitsio.h>
 #include <filesystem>
+#include <memory>
 #include <string_view>
 
 #include "../rtimvImage.hpp"
@@ -48,7 +49,7 @@ struct fitsDirectory : public rtimvImage
 
     size_t m_typeSize{ sizeof( float ) }; ///< Native source bytes per pixel as stored in the FITS file.
 
-    char *m_data{ nullptr }; ///< Pointer to the image data
+    std::unique_ptr<float[]> m_data; ///< Owns the pixels for the displayed FITS frame.
 
     QTimer m_timer; ///< When this times out we check for a new image.
 
@@ -59,10 +60,11 @@ struct fitsDirectory : public rtimvImage
     int m_age_counter{ 0 };
 
   public:
+    /// Require callers to supply the image-access mutex.
     fitsDirectory() = delete;
 
     /// Only c'tor
-    fitsDirectory( std::mutex *mut );
+    fitsDirectory( std::mutex *mut /**< [in] Mutex protecting image access. */ );
 
     /// Set the image key to the directory path
     /**
@@ -176,7 +178,7 @@ struct fitsDirectory : public rtimvImage
      * \returns 0 on success
      * \returns -1 on error
      */
-    int readImage( size_t imno );
+    int readImage( size_t imno /**< [in] Index into the ordered FITS file list. */ );
 
     /// Attempt to open the FITS file and enter the connected state
     /**
@@ -211,16 +213,18 @@ struct fitsDirectory : public rtimvImage
         return m_fpsEst;
     }
 
-    void update_fps(); ///< Update the f.p.s. estimate from the current timestamp and frame numbers.
+    /// Update the f.p.s. estimate for this source.
+    void update_fps();
 
     float ( *pixget )( void *, size_t ){ nullptr }; ///< Pointer to a function to extract the image data as a float.
 
   public:
-    float pixel( size_t n );
+    float pixel( size_t n /**< [in] Linear index in the current frame. */ );
 
     /// Get the native source bytes per pixel.
     size_t bytesPerPixel();
 
+    /// Report the dimensions and path of the displayed FITS frame.
     std::vector<std::string> info();
 };
 

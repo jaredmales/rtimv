@@ -3,8 +3,11 @@
  */
 
 #include "fitsDirectory.hpp"
+#include "fitsImageDimensions.hpp"
 
 #include <iostream>
+#include <new>
+#include <utility>
 #include <mx/ioutils/fileUtils.hpp>
 #include <unistd.h>
 
@@ -224,12 +227,8 @@ int fitsDirectory::readImage( size_t imno )
 
         return -1;
     }
-    m_typeSize = typeSize;
-
-    long *naxes = new long[naxis];
-
-    fits_get_img_size( fptr, naxis, naxes, &fstatus );
-    if( fstatus )
+    auto dimensions = rtimv::readFitsImageDimensions( fptr, naxis, true, fstatus );
+    if( dimensions.m_pixelCount == 0 )
     {
         if( !m_reported )
             std::cerr << "rtimv: error getting dimensions in file " << m_fileList[imno] << "\n";
@@ -238,45 +237,33 @@ int fitsDirectory::readImage( size_t imno )
         fstatus = 0;
         fits_close_file( fptr, &fstatus );
 
-        delete[] naxes;
         return -1;
     }
     m_reported = false;
 
-    // resize the array if needed, which could be a reformat
-    if( m_data == nullptr || m_nx * m_ny != naxes[0] * naxes[1] )
+    std::unique_ptr<float[]> replacement;
+    if( !m_data || static_cast<size_t>( m_nx ) * m_ny != dimensions.m_pixelCount )
     {
-        // If here and m_data is not null, then it is already allocated with new.
-        if( m_data )
-            delete[] m_data;
-        m_data = new char[naxes[0] * naxes[1] * sizeof( float )];
+        replacement.reset( new( std::nothrow ) float[dimensions.m_pixelCount] );
+        if( !replacement )
+        {
+            fits_close_file( fptr, &fstatus );
+            return -1;
+        }
     }
 
-    // always set in case of a reformat
-    m_nx = naxes[0];
-    m_ny = naxes[1];
-
-    long fpix[3];
-    long lpix[3];
-    long inc[3];
-
-    fpix[0] = 1;
-    fpix[1] = 1;
-    fpix[2] = 1;
-
-    lpix[0] = naxes[0];
-    lpix[1] = naxes[1];
-    lpix[2] = 1;
-
-    inc[0] = 1;
-    inc[1] = 1;
-    inc[2] = 1;
-
-    delete[] naxes;
-
+    long fpix[]{ 1, 1, 1 };
+    long inc[]{ 1, 1, 1 };
     int anynul;
-
-    fits_read_subset( fptr, TFLOAT, fpix, lpix, inc, 0, (void *)m_data, &anynul, &fstatus );
+    fits_read_subset( fptr,
+                      TFLOAT,
+                      fpix,
+                      dimensions.m_lastPixel.data(),
+                      inc,
+                      nullptr,
+                      replacement ? replacement.get() : m_data.get(),
+                      &anynul,
+                      &fstatus );
 
     if( fstatus )
     {
@@ -291,8 +278,6 @@ int fitsDirectory::readImage( size_t imno )
     }
     m_reported = false;
 
-    this->pixget = getPixPointer<IMAGESTRUCT_FLOAT>();
-
     fits_close_file( fptr, &fstatus );
 
     if( fstatus )
@@ -301,12 +286,18 @@ int fitsDirectory::readImage( size_t imno )
             std::cerr << "rtimv: error closing file " << m_fileList[imno] << "\n";
         m_reported = true;
 
-        fstatus = 0;
-        fits_close_file( fptr, &fstatus );
-
         return -1;
     }
     m_reported = false;
+
+    if( replacement )
+    {
+        m_data = std::move( replacement );
+    }
+    m_nx = static_cast<uint32_t>( dimensions.m_lastPixel[0] );
+    m_ny = static_cast<uint32_t>( dimensions.m_lastPixel[1] );
+    m_typeSize = typeSize;
+    pixget = getPixPointer<IMAGESTRUCT_FLOAT>();
 
     return 0;
 }
@@ -378,11 +369,7 @@ int fitsDirectory::update()
 
 void fitsDirectory::detach()
 {
-    if( m_data )
-    {
-        delete[] m_data;
-        m_data = 0;
-    }
+    m_data.reset();
 
     m_imageFound = 0;
 
@@ -406,7 +393,7 @@ void fitsDirectory::update_fps()
 
 float fitsDirectory::pixel( size_t n )
 {
-    return pixget( m_data, n );
+    return pixget( m_data.get(), n );
 }
 
 size_t fitsDirectory::bytesPerPixel()

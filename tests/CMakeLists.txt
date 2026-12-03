@@ -28,6 +28,12 @@ target_link_libraries(rtimvBaseGlobalStatsTest PRIVATE commonlib rtimv-shared)
 add_test(NAME rtimvBase_globalStats COMMAND rtimvBaseGlobalStatsTest)
 set_tests_properties(rtimvBase_globalStats PROPERTIES TIMEOUT 30)
 
+add_executable(rtimvFitsDimensionsTest common/rtimvFitsDimensions_test.cpp)
+target_include_directories(rtimvFitsDimensionsTest PRIVATE ${CMAKE_SOURCE_DIR}/src/common)
+target_link_libraries(rtimvFitsDimensionsTest PRIVATE commonlib rtimv-shared)
+add_test(NAME rtimvFitsDimensions COMMAND rtimvFitsDimensionsTest)
+set_tests_properties(rtimvFitsDimensions PROPERTIES TIMEOUT 10)
+
 set(globalStatsGuiSources gui/rtimvGlobalStats_gui_test.cpp
                         ${CMAKE_SOURCE_DIR}/src/gui/rtimvMainWindow.cpp
                         ${CMAKE_SOURCE_DIR}/src/gui/rtimvControlPanel.cpp
