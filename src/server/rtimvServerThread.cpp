@@ -363,12 +363,12 @@ void rtimvServerThread::rpcBegin()
 
 void rtimvServerThread::rpcEnd()
 {
-    m_activeRpc.fetch_sub( 1, std::memory_order_relaxed );
+    m_activeRpc.fetch_sub( 1, std::memory_order_acq_rel );
 }
 
 uint32_t rtimvServerThread::rpcActive()
 {
-    return m_activeRpc.load( std::memory_order_relaxed );
+    return m_activeRpc.load( std::memory_order_acquire );
 }
 
 grpc::ServerUnaryReactor *rtimvServerThread::newImagePleaseReactor( remote_rtimv::Image *reply,

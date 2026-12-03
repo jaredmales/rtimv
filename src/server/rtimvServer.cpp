@@ -238,14 +238,15 @@ std::string summarizeBaseConfigOverrides( const rtimvBase::startupConfig &settin
 
 struct rpcActivityGuard
 {
-    rtimvServerThread *m_imageTh{ nullptr };
+    /// Session whose active-operation count was incremented before constructing the guard.
+    rtimvServerThread *m_imageTh;
 
-    rpcActivityGuard() = default;
-
-    explicit rpcActivityGuard( rtimvServerThread *imageTh ) : m_imageTh( imageTh )
+    /// Release an activity registration at the end of a handler or configuration.
+    explicit rpcActivityGuard( rtimvServerThread *imageTh /**< [in] Registered session. */ ) : m_imageTh( imageTh )
     {
     }
 
+    /// Mark the operation complete so idle cleanup can retire the session.
     ~rpcActivityGuard()
     {
         if( m_imageTh )
@@ -542,7 +543,7 @@ void rtimvServer::startServer()
                 uniqueLockT ulock( m_clientMutex );
 
                 auto staleClient = m_clients.find( ckey );
-                if( staleClient != m_clients.end() )
+                if( staleClient != m_clients.end() && staleClient->second == nullptr )
                 {
                     m_clients.erase( staleClient );
                 }
@@ -564,51 +565,45 @@ void rtimvServer::startServer()
                         continue;
                     }
 
-                    // get key,
-                    std::string ckey = client->first; // save this b/c it's going away
-                    std::string image0 = image0OrUnknown( imageTh );
-
-                    // give up shared mutex,
+                    const std::string ckey = client->first;
                     slock.unlock();
-                    // erase under exclusive lock, then do thread shutdown without holding the client lock.
+
+                    // A handler may have acquired the session while the shared lock was held.
                     rtimvServerThread *staleThread = nullptr;
-                    {
+                    { // mutex scope
                         uniqueLockT ulock( m_clientMutex );
                         auto staleClient = m_clients.find( ckey );
-                        if( staleClient != m_clients.end() )
+                        if( staleClient != m_clients.end() && staleClient->second == imageTh &&
+                            imageTh->sinceLastRequest() > m_clientDisconnect && imageTh->rpcActive() == 0 &&
+                            imageTh->pendingImageRequests() == 0 )
                         {
-                            staleThread = staleClient->second;
+                            staleThread = imageTh;
                             m_clients.erase( staleClient );
                         }
                     }
 
                     if( staleThread != nullptr )
                     {
-                        staleThread->quit();
-
-                        if( !staleThread->wait( 1000 ) )
+                        const std::string image0 = image0OrUnknown( staleThread );
+                        if( staleThread->isRunning() )
                         {
-                            std::cerr << rtimv::formatServerLogMessage( m_calledName,
-                                                                        m_logAppName,
-                                                                        ckey,
-                                                                        image0,
-                                                                        "QThread didn't quit, terminating" )
-                                      << '\n';
-                            staleThread->terminate();
+                            connect( staleThread, &QThread::finished, staleThread, &QObject::deleteLater );
+                            staleThread->quit();
                         }
-
-                        staleThread->deleteLater();
+                        else
+                        {
+                            staleThread->deleteLater();
+                        }
+                        std::cout << rtimv::formatServerLogMessage(
+                                         m_calledName, m_logAppName, ckey, image0, "disconnected" )
+                                  << '\n';
                     }
-
-                    std::cout << rtimv::formatServerLogMessage(
-                                     m_calledName, m_logAppName, ckey, image0, "disconnected" )
-                              << '\n';
 
                     break; // give up mutex and start loop over
                 }
                 else if( slr > m_clientSleep )
                 {
-                    if( pendingRequests == 0 && !imageTh->asleep() )
+                    if( pendingRequests == 0 && imageTh->rpcActive() == 0 && !imageTh->asleep() )
                     {
                         imageTh->emit_gotosleep();
                         std::cout << rtimv::formatServerLogMessage( m_calledName,
@@ -1533,9 +1528,8 @@ void rtimvServer::doConfigure( const configSpec *cspec )
 
     delete cspec;
 
+    rtimvServerThread *imageTh;
     { // mutex scope
-
-        // Get a unique lock on clients to insert
         uniqueLockT ulock( m_clientMutex );
 
         if( m_clients.count( uri ) > 0 )
@@ -1546,33 +1540,12 @@ void rtimvServer::doConfigure( const configSpec *cspec )
             return;
         }
 
-        rtimvServerThread *imageTh = new rtimvServerThread( uri,
-                                                            argv,
-                                                            m_qualityDefault,
-                                                            m_calledName,
-                                                            m_logAppName ); // takes ownership of argv
-
-        m_clients.insert( clientT( uri, imageTh ) );
-
-        ///\todo check errors on insert!
+        auto session = std::make_unique<rtimvServerThread>( uri, argv, m_qualityDefault, m_calledName, m_logAppName );
+        m_clients.insert( clientT( uri, session.get() ) );
+        imageTh = session.release();
+        imageTh->rpcBegin();
     }
-
-    rtimvServerThread *imageTh = nullptr;
-    {
-        sharedLockT slock( m_clientMutex );
-        auto clientIt = m_clients.find( uri );
-        if( clientIt != m_clients.end() )
-        {
-            imageTh = clientIt->second;
-        }
-    }
-    if( imageTh == nullptr )
-    {
-        std::cerr << rtimv::formatServerLogMessage(
-                         m_calledName, m_logAppName, uri, reqImage0, "missing thread after insert" )
-                  << '\n';
-        return;
-    }
+    rpcActivityGuard configurationGuard( imageTh );
 
     imageTh->configure();
 
