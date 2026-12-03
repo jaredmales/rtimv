@@ -568,6 +568,9 @@ class rtimvBase : public mx::app::application
     /// Owned buffer that stores unfiltered calibrated pixel data.
     float *m_calDataRaw{ nullptr };
 
+    /// Calibration used to fill the current raw buffer, accessed with m_rawMutex held.
+    float ( *m_lastRawPixel )( rtimvBase *, size_t ){ nullptr };
+
     /// Pointer to the currently active calibrated data buffer.
     /** Normally this points at \ref m_calDataRaw. When filtering is enabled it points at
      * filter output buffers managed elsewhere.
@@ -605,25 +608,31 @@ class rtimvBase : public mx::app::application
      * @{
      */
   public:
-    void subtractDark( bool sd );
+    /// Set whether calibration subtracts a usable dark image.
+    void subtractDark( bool sd /**< [in] Requested dark-subtraction state. */ );
 
+    /// Return the requested dark-subtraction state.
     bool subtractDark();
 
-    void applyMask( bool amsk );
+    /// Set whether calibration applies a usable ordinary mask.
+    void applyMask( bool amsk /**< [in] Requested ordinary-mask state. */ );
 
+    /// Return the requested ordinary-mask state.
     bool applyMask();
 
-    void applySatMask( bool asmsk );
+    /// Set whether the display highlights saturated pixels.
+    void applySatMask( bool asmsk /**< [in] Requested saturation-highlight state. */ );
 
+    /// Return the requested saturation-highlight state.
     bool applySatMask();
 
     /// The fuction pointer type for accessing pixels with calibrations applied.
     typedef float ( *pixelF )( rtimvBase *, size_t );
 
-    /// Returns a pointer to the static pixel value calculation function for the current calibration configuration
-    /** Calibration configuration includes the value of m_subtractDark, m_applyMask.
+    /// Select the pixel calculation for the available sources and requested corrections.
+    /** Hold m_rawMutex while choosing the function and applying it to source pixels.
      *
-     * \returns a pointer to one of pixel_noCal, pixel_subDark, pixel_applyMask, pixel_subDarkApplyMask.
+     * \returns a pixel calculation function, or nullptr when the science image is unavailable.
      */
     pixelF rawPixel();
 

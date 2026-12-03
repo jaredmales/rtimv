@@ -333,6 +333,41 @@ void testGlobalSelection()
     require( base.globalStats().m_count == 1 && base.globalStats().m_median == 7, "single-pixel global image failed" );
 }
 
+/// Verify either correction survives loss or resizing of the other source on a static science frame.
+void testCalibrationFallback()
+{
+    TestBase base;
+    base.subtractDark( true );
+    base.applyMask( true );
+    require( base.calPixel( 0, 0 ) == 0 && base.calPixel( 1, 1 ) == 0,
+             "dark subtraction and masking were not applied together" );
+
+    base.source( 1 ).detach();
+    base.updateImages();
+    require( base.calPixel( 0, 0 ) == 1 && base.calPixel( 1, 1 ) == 0,
+             "a detached dark image disabled an available mask" );
+    base.source( 1 ).m_valid = true;
+    base.source( 1 ).m_width = 1;
+    base.updateImages();
+    require( base.calPixel( 0, 0 ) == 1 && base.calPixel( 1, 1 ) == 0,
+             "a mismatched dark image disabled an available mask" );
+
+    base.source( 1 ).m_width = 2;
+    base.source( 2 ).detach();
+    base.updateImages();
+    require( base.calPixel( 0, 0 ) == 0 && base.calPixel( 1, 1 ) == 199,
+             "a detached mask disabled an available dark image" );
+    base.source( 2 ).m_valid = true;
+    base.source( 2 ).m_height = 1;
+    base.updateImages();
+    require( base.calPixel( 0, 0 ) == 0 && base.calPixel( 1, 1 ) == 199,
+             "a mismatched mask disabled an available dark image" );
+
+    base.source( 2 ).m_height = 2;
+    base.updateImages();
+    require( base.calPixel( 1, 1 ) == 0, "mask recovery did not recalibrate the current image" );
+}
+
 /// Verify masked selection, independent controls, and source lifecycle.
 void testSelection()
 {
@@ -515,6 +550,7 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
     try
     {
         testGlobalSelection();
+        testCalibrationFallback();
         testSelection();
         testProcessing();
         testAdaptiveMaskSampling();

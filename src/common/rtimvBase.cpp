@@ -1176,8 +1176,16 @@ void rtimvBase::updateImages()
         }
     }
 
+    bool refresh = doupdate >= RTIMVIMAGE_IMUPDATE || supportUpdate >= RTIMVIMAGE_IMUPDATE;
+    if( !refresh && ( m_subtractDark || m_applyMask ) )
+    { // mutex scope
+        std::lock_guard<std::mutex> rawLock( m_rawMutex );
+        const auto calibration = rawPixel();
+        refresh = calibration && calibration != m_lastRawPixel;
+    }
+
     ///\todo onConnect may need to wait a sec to let things settle.
-    if( doupdate >= RTIMVIMAGE_IMUPDATE || supportUpdate >= RTIMVIMAGE_IMUPDATE )
+    if( refresh )
     {
         mtxUL_changeImdata();
 
@@ -1389,101 +1397,23 @@ bool rtimvBase::applyMTF()
 
 rtimvBase::pixelF rtimvBase::rawPixel()
 {
-    pixelF _pixel = nullptr;
-
-    if( m_images[0] == nullptr )
+    if( !imageValid( 0 ) )
     {
-        return _pixel; // no valid base image
+        return nullptr;
     }
 
-    if( m_images[0]->valid() )
-    {
-        _pixel = &pixel_noCal; // default if there is a valid base image.
-    }
-    else
-    {
-        return _pixel; // no valid base image
-    }
+    auto *science = m_images[0];
+    const auto usable = [this, science]( size_t index )
+    { return imageValid( index ) && m_images[index]->nx() == science->nx() && m_images[index]->ny() == science->ny(); };
 
-    if( m_subtractDark == true && m_applyMask == false )
+    const bool subtract = m_subtractDark && usable( 1 );
+    const bool mask = m_applyMask && usable( 2 );
+    if( subtract )
     {
-        if( m_images[1] == nullptr )
-        {
-            return _pixel;
-        }
-
-        if( m_images[1]->nx() != m_images[0]->nx() || m_images[1]->ny() != m_images[0]->ny() )
-        {
-            return _pixel;
-        }
-
-        if( m_images[0]->valid() && m_images[1]->valid() )
-        {
-            _pixel = &pixel_subDark;
-        }
+        return mask ? &pixel_subDarkApplyMask : &pixel_subDark;
     }
 
-    if( m_subtractDark == false && m_applyMask == true )
-    {
-        if( m_images[2] == nullptr )
-            return _pixel;
-
-        if( m_images[2]->nx() != m_images[0]->nx() || m_images[2]->ny() != m_images[0]->ny() )
-            return _pixel;
-
-        if( m_images[0]->valid() && m_images[2]->valid() )
-            _pixel = &pixel_applyMask;
-    }
-
-    if( m_subtractDark == true && m_applyMask == true )
-    {
-
-        if( m_images[1] == nullptr && m_images[2] == nullptr )
-        {
-            return _pixel;
-        }
-        else if( m_images[2] == nullptr )
-        {
-            if( m_images[1]->nx() != m_images[0]->nx() || m_images[1]->ny() != m_images[0]->ny() )
-            {
-                return _pixel;
-            }
-
-            if( m_images[1]->valid() )
-            {
-                _pixel = &pixel_subDark;
-            }
-        }
-        else if( m_images[1] == nullptr )
-        {
-            if( m_images[2]->nx() != m_images[0]->nx() || m_images[2]->ny() != m_images[0]->ny() )
-            {
-                return _pixel;
-            }
-
-            if( m_images[2]->valid() )
-            {
-                _pixel = &pixel_applyMask;
-            }
-        }
-        else
-        {
-            if( m_images[1]->nx() != m_images[0]->nx() || m_images[1]->ny() != m_images[0]->ny() )
-            {
-                return _pixel;
-            }
-            if( m_images[2]->nx() != m_images[0]->nx() || m_images[2]->ny() != m_images[0]->ny() )
-            {
-                return _pixel;
-            }
-            if( m_images[1]->valid() && m_images[2]->valid() )
-            {
-                _pixel = &pixel_subDarkApplyMask;
-            }
-        }
-    }
-
-    return _pixel;
+    return mask ? &pixel_applyMask : &pixel_noCal;
 }
 
 float rtimvBase::pixel_noCal( rtimvBase *imv, size_t idx )
@@ -2500,6 +2430,7 @@ void rtimvBase::mtxUL_changeImdata( bool newdata )
             mtxL_snapshotGlobalStats();
             m_globalStatsRefresh = false;
         }
+        m_lastRawPixel = _pixel;
 
     } // unique lock scope -- lock and rawlock release
 
