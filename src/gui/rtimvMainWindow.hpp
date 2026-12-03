@@ -1236,6 +1236,9 @@ class rtimvMainWindow : public QWidget, public RTIMV_BASE
      *@{
      */
   protected:
+    /// Whether to log routine plugin discovery and loading diagnostics.
+    bool m_logPlugins{ false };
+
     /// Plugin paths discovered during startup.
     QStringList m_pluginFileNames;
 

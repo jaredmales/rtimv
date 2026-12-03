@@ -14,6 +14,7 @@
 #include <QtPlugin>
 #include <QGraphicsScene>
 #include <QKeyEvent>
+#include <QVariant>
 
 #include "rtimvDictionary.hpp"
 #include "rtimvGraphicsView.hpp"
@@ -63,6 +64,10 @@ enum class warningLevel
  */
 class rtimvInterface : public QObject
 {
+  private:
+    /// Qt property carrying the viewer's verbose logging setting without changing the plugin object layout.
+    static constexpr char m_logVerboseProperty[] = "rtimv.log.plugins";
+
   protected:
     /// Program called-name used in standardized plugin log prefixes.
     std::string m_logCalledName{ "rtimv" };
@@ -162,6 +167,21 @@ class rtimvInterface : public QObject
     void pluginLogInfo( std::string_view message /**< [in] Message text to append. */ ) const
     {
         std::cout << formatPluginLogMessage( message ) << '\n';
+    }
+
+    /// Set the viewer's verbose logging setting before attaching the plugin.
+    void setPluginLogVerbose( bool enabled /**< [in] Whether the viewer enables verbose plugin logging. */ )
+    {
+        setProperty( m_logVerboseProperty, enabled );
+    }
+
+    /// Write a standardized plugin message to stdout when verbose logging is enabled.
+    void pluginLogVerbose( std::string_view message /**< [in] Message text to append. */ ) const
+    {
+        if( property( m_logVerboseProperty ).toBool() )
+        {
+            pluginLogInfo( message );
+        }
     }
 
     /// Write a standardized plugin error message to stderr.

@@ -264,9 +264,8 @@ rtimvMainWindow::rtimvMainWindow( int argc, char **argv, QWidget *Parent, Qt::Wi
     /* -- static plugins -- */
     const auto staticInstances = QPluginLoader::staticInstances();
 
-    for( QObject *plugin : staticInstances )
+    if( m_logPlugins && !staticInstances.isEmpty() )
     {
-        static_cast<void>( plugin );
         std::cerr << formatBaseLogMessage( "loaded static plugins" ) << '\n';
     }
 
@@ -295,12 +294,15 @@ rtimvMainWindow::rtimvMainWindow( int argc, char **argv, QWidget *Parent, Qt::Wi
                 }
                 else
                 {
-                    std::cerr << formatBaseLogMessage( std::string( "loaded plugin " ) + fileName.toStdString() )
-                              << '\n';
+                    if( m_logPlugins )
+                    {
+                        std::cerr << formatBaseLogMessage( std::string( "loaded plugin " ) + fileName.toStdString() )
+                                  << '\n';
+                    }
                     m_pluginFileNames += fileName;
                 }
             }
-            else
+            else if( m_logPlugins || !loader.metaData().isEmpty() )
             {
                 std::cerr << formatBaseLogMessage( std::string( "failed to load plugin " ) + fileName.toStdString() +
                                                    ": " + loader.errorString().toStdString() )
@@ -360,7 +362,11 @@ rtimvMainWindow::rtimvMainWindow( int argc, char **argv, QWidget *Parent, Qt::Wi
 
     for( const QString &dir : pluginSearchDirs )
     {
-        std::cerr << formatBaseLogMessage( std::string( "scanning plugin directory " ) + dir.toStdString() ) << '\n';
+        if( m_logPlugins )
+        {
+            std::cerr << formatBaseLogMessage( std::string( "scanning plugin directory " ) + dir.toStdString() )
+                      << '\n';
+        }
         loadPluginsFromDir( QDir( dir ) );
     }
 
@@ -554,6 +560,16 @@ void rtimvMainWindow::setupConfig()
                 "string",
                 "Color for masked pixels. Use a color name, #RRGGBB, mean, median, or mode. Defaults to the window "
                 "background." );
+
+    config.add( "log.plugins",
+                "",
+                "log.plugins",
+                mx::app::argType::Required,
+                "log",
+                "plugins",
+                false,
+                "bool",
+                "Enable verbose plugin discovery and loading logs. Default is false." );
 }
 
 void rtimvMainWindow::loadConfig()
@@ -585,6 +601,7 @@ void rtimvMainWindow::loadConfig()
     config( m_userItemCrossWidthMin, "tools.crossWidthMin" );
     config( m_warningBorderWidth, "tools.warningBorderWidth" );
     config( m_statsShowDialogOnStartup, "stats.showDialog" );
+    config( m_logPlugins, "log.plugins" );
 
     if( config.isSet( "mask.color" ) )
     {
@@ -4416,6 +4433,7 @@ int rtimvMainWindow::loadPlugin( QObject *plugin )
     {
         ri->setLogContext( m_calledName, m_logAppName, logImage0() );
         ri->setPluginName( plugin->metaObject()->className() );
+        ri->setPluginLogVerbose( m_logPlugins );
     }
 
     if( rdi )

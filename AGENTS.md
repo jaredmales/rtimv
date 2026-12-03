@@ -105,6 +105,10 @@ Follow these code style and documentation rules exactly.
 19) Keep This File Current
   - Add new standing style/documentation instructions and coding conventions to `AGENTS.md` as they are introduced.
 
+20) Plugin Startup Logging
+  - Use `pluginLogVerbose()` for routine plugin startup diagnostics so they follow the viewer's `log.plugins` setting.
+  - Use `pluginLogError()` for failures that should always be reported.
+
 When you finish:
 - Summarize what changed.
 - List affected files.

@@ -43,6 +43,7 @@ Each candidate plugin object is passed through `rtimvMainWindow::loadPlugin()`. 
 - detects which supported interfaces the plugin implements
 - sets plugin log context with `setLogContext()`
 - sets a plugin label with `setPluginName()`
+- passes the viewer's `log.plugins` setting to the plugin before attachment
 - calls `attachDictionary()` when the plugin implements `rtimvDictionaryInterface`
 - calls `attachOverlay()` when the plugin implements `rtimvOverlayInterface`
 - registers optional plugin text overlays when `hasTextOverlay()` returns `true`
@@ -73,9 +74,15 @@ Useful inherited helpers include:
 - `setPluginName()`
 - `formatPluginLogMessage()`
 - `pluginLogInfo()`
+- `pluginLogVerbose()`
 - `pluginLogError()`
 
-These keep plugin log output consistent with the rest of `rtimv`.
+Use `pluginLogVerbose()` for routine startup messages such as `"not configured"`. Both `rtimv` and `rtimvClient`
+enable these messages with `--log.plugins=true` or `plugins=true` under `[log]` in the local config file.
+`pluginLogInfo()` and `pluginLogError()` always emit their messages.
+
+To migrate a plugin, change its routine startup calls from `pluginLogInfo()` to `pluginLogVerbose()` and rebuild
+against the updated headers. The existing Qt plugin interface IDs still apply.
 
 ## Dictionary Plugins
 
