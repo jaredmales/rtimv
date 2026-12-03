@@ -9,6 +9,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPalette>
@@ -1197,6 +1198,30 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
             auto *view = window.findChild<rtimvGraphicsView *>( "graphicsView" );
             require( view, "graphics view missing" );
             checkColorBoxAutoscale( window, view, imagePath, pixels );
+#ifndef RTIMV_GRPC
+            window.launchControlPanel();
+            auto *panel = window.findChild<rtimvControlPanel *>();
+            require( panel, "control panel missing" );
+
+            const float flatValue = std::numeric_limits<float>::max();
+            std::fill( pixels.begin(), pixels.end(), flatValue );
+            const auto replacement = imagePath + ".new.fits";
+            fits.write( replacement, pixels.data(), 32, 32, 1 );
+            std::filesystem::rename( replacement, imagePath );
+            require(
+                waitUntil( [&]() { return window.maxImageData() == flatValue && window.minImageData() == flatValue; } ),
+                "viewer did not load the uniform high-value image" );
+
+            panel->update_panel();
+            panel->updateMouseCoords( 1, 1, flatValue );
+            auto *pixel = panel->findChild<QLabel *>( "TextPixelVal" );
+            auto *maximum = panel->findChild<QLineEdit *>( "maxdatEntry" );
+            auto *slider = panel->findChild<QSlider *>( "maxdatSlider" );
+            require( pixel && pixel->text().toFloat() == flatValue, "pixel readout lost a large finite value" );
+            require( maximum && maximum->text().toFloat() == flatValue, "scale readout lost a large finite value" );
+            require( slider && slider->sliderPosition() == slider->minimum(),
+                     "flat image left the scale slider out of range" );
+#endif
         }
         else if( startupTests )
         {

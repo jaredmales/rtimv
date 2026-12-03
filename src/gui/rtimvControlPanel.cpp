@@ -7,6 +7,27 @@
 #include "rtimvControlPanel.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <QSignalBlocker>
+
+namespace
+{
+
+/// Update a slider from a fraction of the displayed range without emitting a control change.
+void updateRelativeSlider( QSlider *slider, /**< [in,out] Slider to update. */
+                           double offset,   /**< [in] Value relative to the start of the range. */
+                           double range     /**< [in] Width of the range. */
+)
+{
+    const double fraction =
+        range > 0 && std::isfinite( range ) && std::isfinite( offset ) ? std::clamp( offset / range, 0.0, 1.0 ) : 0.0;
+    const double position =
+        std::lerp( static_cast<double>( slider->minimum() ), static_cast<double>( slider->maximum() ), fraction );
+    const QSignalBlocker blocker( slider );
+    slider->setSliderPosition( static_cast<int>( std::round( position ) ) );
+}
+
+} // namespace
 
 rtimvControlPanel::rtimvControlPanel()
 {
@@ -232,21 +253,15 @@ void rtimvControlPanel::update_panel()
 
 void rtimvControlPanel::update_ZoomSlider()
 {
-    m_ui.ZoomSlider->blockSignals( true );
-    m_ui.ZoomSlider->setSliderPosition(
-        (int)( ( m_imv->zoomLevel() - m_imv->zoomLevelMin() ) / ( m_imv->zoomLevelMax() - m_imv->zoomLevelMin() ) *
-                   ( m_ui.ZoomSlider->maximum() - m_ui.ZoomSlider->minimum() ) +
-               .5 ) );
-    m_ui.ZoomSlider->blockSignals( false );
+    updateRelativeSlider( m_ui.ZoomSlider,
+                          static_cast<double>( m_imv->zoomLevel() ) - m_imv->zoomLevelMin(),
+                          static_cast<double>( m_imv->zoomLevelMax() ) - m_imv->zoomLevelMin() );
 }
 
 void rtimvControlPanel::update_ZoomEntry()
 {
-    char newz[10];
-    sprintf( newz, "%4.2f", m_imv->zoomLevel() );
-
     m_ui.ZoomEntry->blockSignals( true );
-    m_ui.ZoomEntry->setText( newz );
+    m_ui.ZoomEntry->setText( QString::asprintf( "%4.2f", m_imv->zoomLevel() ) );
     m_ui.ZoomEntry->blockSignals( false );
 }
 
@@ -500,23 +515,16 @@ void rtimvControlPanel::updateMouseCoords( double x, double y, double v )
 {
     if( !m_pointerViewFixed )
     {
-        char tmpr[15];
-        sprintf( tmpr, "%8.2f", x );
-
         m_ui.TextCoordX->blockSignals( true );
-        m_ui.TextCoordX->setText( tmpr );
+        m_ui.TextCoordX->setText( QString::asprintf( "%8.2f", x ) );
         m_ui.TextCoordX->blockSignals( false );
 
-        sprintf( tmpr, "%8.2f", y );
-
         m_ui.TextCoordY->blockSignals( true );
-        m_ui.TextCoordY->setText( tmpr );
+        m_ui.TextCoordY->setText( QString::asprintf( "%8.2f", y ) );
         m_ui.TextCoordY->blockSignals( false );
 
-        sprintf( tmpr, "%8.2f", v );
-
         m_ui.TextPixelVal->blockSignals( true );
-        m_ui.TextPixelVal->setText( tmpr );
+        m_ui.TextPixelVal->setText( QString::asprintf( "%8.2f", v ) );
         m_ui.TextPixelVal->blockSignals( false );
 
         if( m_pointerViewEmpty && m_pointerViewMode == PointerViewEnabled )
@@ -644,43 +652,29 @@ void rtimvControlPanel::on_colorbarCombo_activated( int cb )
 
 void rtimvControlPanel::update_mindatSlider()
 {
-    int pos;
-
-    pos = (int)( m_ui.mindatSlider->minimum() +
-                 ( m_imv->minScaleData() - m_imv->minImageData() ) / ( m_imv->maxImageData() - m_imv->minImageData() ) *
-                     ( m_ui.mindatSlider->maximum() - m_ui.mindatSlider->minimum() ) +
-                 .5 );
-
-    m_ui.mindatSlider->blockSignals( true );
-    m_ui.mindatSlider->setSliderPosition( pos );
-    m_ui.mindatSlider->blockSignals( false );
+    updateRelativeSlider( m_ui.mindatSlider,
+                          static_cast<double>( m_imv->minScaleData() ) - m_imv->minImageData(),
+                          static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData() );
 }
 
 void rtimvControlPanel::update_mindatEntry()
 {
-    char tmps[15];
     if( !m_ui.mindatEntry->hasFocus() )
     {
-        sprintf( tmps, "%14.1f", m_imv->minScaleData() );
-
         m_ui.mindatEntry->blockSignals( true );
-        m_ui.mindatEntry->setText( tmps );
+        m_ui.mindatEntry->setText( QString::asprintf( "%14.1f", m_imv->minScaleData() ) );
         m_ui.mindatEntry->blockSignals( false );
     }
 }
 
 void rtimvControlPanel::update_mindatRelEntry()
 {
-    char tmps[15];
     if( !m_ui.mindatRelEntry->hasFocus() )
     {
-        sprintf( tmps,
-                 "%5.3f",
-                 ( m_imv->minScaleData() - m_imv->minImageData() ) /
-                     ( m_imv->maxImageData() - m_imv->minImageData() ) );
-
+        const double offset = static_cast<double>( m_imv->minScaleData() ) - m_imv->minImageData();
+        const double range = static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData();
         m_ui.mindatRelEntry->blockSignals( true );
-        m_ui.mindatRelEntry->setText( tmps );
+        m_ui.mindatRelEntry->setText( QString::asprintf( "%5.3f", offset / range ) );
         m_ui.mindatRelEntry->blockSignals( false );
     }
 }
@@ -689,16 +683,9 @@ void rtimvControlPanel::update_maxdatSlider()
 {
     if( !m_ui.maxdatSlider->hasFocus() )
     {
-        int pos;
-        pos = (int)( m_ui.maxdatSlider->minimum() +
-                     ( m_imv->maxScaleData() - m_imv->minImageData() ) /
-                         ( m_imv->maxImageData() - m_imv->minImageData() ) *
-                         ( m_ui.maxdatSlider->maximum() - m_ui.maxdatSlider->minimum() ) +
-                     .5 );
-
-        m_ui.maxdatSlider->blockSignals( true );
-        m_ui.maxdatSlider->setSliderPosition( pos );
-        m_ui.maxdatSlider->blockSignals( false );
+        updateRelativeSlider( m_ui.maxdatSlider,
+                              static_cast<double>( m_imv->maxScaleData() ) - m_imv->minImageData(),
+                              static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData() );
     }
 }
 
@@ -706,29 +693,22 @@ void rtimvControlPanel::update_maxdatSlider()
 
 void rtimvControlPanel::update_maxdatEntry()
 {
-    char tmps[15];
     if( !m_ui.maxdatEntry->hasFocus() )
     {
-        sprintf( tmps, "%14.1f", m_imv->maxScaleData() );
-
         m_ui.maxdatEntry->blockSignals( true );
-        m_ui.maxdatEntry->setText( tmps );
+        m_ui.maxdatEntry->setText( QString::asprintf( "%14.1f", m_imv->maxScaleData() ) );
         m_ui.maxdatEntry->blockSignals( false );
     }
 }
 
 void rtimvControlPanel::update_maxdatRelEntry()
 {
-    char tmps[15];
     if( !m_ui.maxdatRelEntry->hasFocus() )
     {
-        sprintf( tmps,
-                 "%5.3f",
-                 ( m_imv->maxScaleData() - m_imv->minImageData() ) /
-                     ( m_imv->maxImageData() - m_imv->minImageData() ) );
-
+        const double offset = static_cast<double>( m_imv->maxScaleData() ) - m_imv->minImageData();
+        const double range = static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData();
         m_ui.maxdatRelEntry->blockSignals( true );
-        m_ui.maxdatRelEntry->setText( tmps );
+        m_ui.maxdatRelEntry->setText( QString::asprintf( "%5.3f", offset / range ) );
         m_ui.maxdatRelEntry->blockSignals( false );
     }
 }
@@ -737,85 +717,62 @@ void rtimvControlPanel::update_biasSlider()
 {
     if( !m_ui.biasSlider->hasFocus() )
     {
-        int pos;
-        pos = (int)( m_ui.biasSlider->minimum() +
-                     ( .5 * ( m_imv->maxScaleData() + m_imv->minScaleData() ) - m_imv->minImageData() ) /
-                         ( m_imv->maxImageData() - m_imv->minImageData() ) *
-                         ( m_ui.biasSlider->maximum() - m_ui.biasSlider->minimum() ) +
-                     .5 );
-
-        m_ui.biasSlider->blockSignals( true );
-        m_ui.biasSlider->setSliderPosition( pos );
-        m_ui.biasSlider->blockSignals( false );
+        const double bias = 0.5 * ( static_cast<double>( m_imv->maxScaleData() ) + m_imv->minScaleData() );
+        updateRelativeSlider( m_ui.biasSlider,
+                              bias - m_imv->minImageData(),
+                              static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData() );
     }
 }
 
 void rtimvControlPanel::update_biasEntry()
 {
-    char tmps[15];
     if( !m_ui.biasEntry->hasFocus() )
     {
-        sprintf( tmps, "%14.1f", 0.5 * ( m_imv->maxScaleData() + m_imv->minScaleData() ) );
-
+        const double bias = 0.5 * ( static_cast<double>( m_imv->maxScaleData() ) + m_imv->minScaleData() );
         m_ui.biasEntry->blockSignals( true );
-        m_ui.biasEntry->setText( tmps );
+        m_ui.biasEntry->setText( QString::asprintf( "%14.1f", bias ) );
         m_ui.biasEntry->blockSignals( false );
     }
 }
 
 void rtimvControlPanel::update_biasRelEntry()
 {
-    char tmps[15];
     if( !m_ui.biasRelEntry->hasFocus() )
     {
-        sprintf( tmps,
-                 "%5.3f",
-                 ( 0.5 * ( m_imv->maxScaleData() + m_imv->minScaleData() ) - m_imv->minImageData() ) /
-                     ( m_imv->maxImageData() - m_imv->minImageData() ) );
-
+        const double bias = 0.5 * ( static_cast<double>( m_imv->maxScaleData() ) + m_imv->minScaleData() );
+        const double range = static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData();
         m_ui.biasRelEntry->blockSignals( true );
-        m_ui.biasRelEntry->setText( tmps );
+        m_ui.biasRelEntry->setText( QString::asprintf( "%5.3f", ( bias - m_imv->minImageData() ) / range ) );
         m_ui.biasRelEntry->blockSignals( false );
     }
 }
 
 void rtimvControlPanel::update_contrastSlider()
 {
-    int pos;
-    pos = (int)( m_ui.contrastSlider->minimum() +
-                 ( m_imv->maxScaleData() - m_imv->minScaleData() ) / ( m_imv->maxImageData() - m_imv->minImageData() ) *
-                     ( m_ui.biasSlider->maximum() - m_ui.biasSlider->minimum() ) +
-                 .5 );
-
-    m_ui.contrastSlider->blockSignals( true );
-    m_ui.contrastSlider->setSliderPosition( pos );
-    m_ui.contrastSlider->blockSignals( false );
+    updateRelativeSlider( m_ui.contrastSlider,
+                          static_cast<double>( m_imv->maxScaleData() ) - m_imv->minScaleData(),
+                          static_cast<double>( m_imv->maxImageData() ) - m_imv->minImageData() );
 }
 
 void rtimvControlPanel::update_contrastEntry()
 {
-    char tmps[15];
     if( !m_ui.contrastEntry->hasFocus() )
     {
-        sprintf( tmps, "%14.1f", ( m_imv->maxScaleData() - m_imv->minScaleData() ) );
-
+        const double contrast = static_cast<double>( m_imv->maxScaleData() ) - m_imv->minScaleData();
         m_ui.contrastEntry->blockSignals( true );
-        m_ui.contrastEntry->setText( tmps );
+        m_ui.contrastEntry->setText( QString::asprintf( "%14.1f", contrast ) );
         m_ui.contrastEntry->blockSignals( false );
     }
 }
 
 void rtimvControlPanel::update_contrastRelEntry()
 {
-    char tmps[15];
     if( !m_ui.contrastRelEntry->hasFocus() )
     {
-        sprintf( tmps,
-                 "%5.1f",
-                 m_imv->maxImageData() - m_imv->minImageData() / ( m_imv->maxScaleData() - m_imv->minScaleData() ) );
-
+        const double contrast = static_cast<double>( m_imv->maxScaleData() ) - m_imv->minScaleData();
         m_ui.contrastRelEntry->blockSignals( true );
-        m_ui.contrastRelEntry->setText( tmps );
+        m_ui.contrastRelEntry->setText(
+            QString::asprintf( "%5.1f", m_imv->maxImageData() - m_imv->minImageData() / contrast ) );
         m_ui.contrastRelEntry->blockSignals( false );
     }
 }
