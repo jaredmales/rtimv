@@ -59,16 +59,28 @@ rtimvBase::rtimvBase()
 
 rtimvBase::~rtimvBase()
 {
-    if( m_foundation )
+    const auto shutdownImages = [this]()
     {
-        if( m_foundation->thread() == QThread::currentThread() )
+        if( m_foundation )
         {
             m_foundation->shutdown();
         }
-        else
+
+        // A source can still have a worker using m_rawMutex until its destructor returns.
+        for( auto *image : m_images )
         {
-            QMetaObject::invokeMethod( m_foundation, "shutdown", Qt::BlockingQueuedConnection );
+            delete image;
         }
+        m_images.clear();
+    };
+
+    if( m_foundation && m_foundation->thread() != QThread::currentThread() )
+    {
+        QMetaObject::invokeMethod( m_foundation, shutdownImages, Qt::BlockingQueuedConnection );
+    }
+    else
+    {
+        shutdownImages();
     }
 
     if( m_calDataRaw != nullptr )
@@ -88,14 +100,6 @@ rtimvBase::~rtimvBase()
     {
         delete m_qim;
         m_qim = nullptr;
-    }
-
-    for( size_t n = 0; n < m_images.size(); ++n )
-    {
-        if( m_images[n] )
-        {
-            m_images[n]->deleteLater();
-        }
     }
 
     if( m_foundation )

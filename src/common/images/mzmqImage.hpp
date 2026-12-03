@@ -5,7 +5,9 @@
 #ifndef rtimv_mzmqImage_hpp
 #define rtimv_mzmqImage_hpp
 
+#include <atomic>
 #include <ctime>
+#include <memory>
 #include <thread>
 
 #ifndef ZMQ_BUILD_DRAFT_API
@@ -35,15 +37,16 @@ struct mzmqImage : public rtimvImage
     int m_timeout{ 100 }; ///< The image display timeout, should be set from the managing process.  Only used for F.P.S.
                           ///< calculations.
 
-    uint32_t m_nx{ 0 }; ///< Size of the image in pixels in the x direction (horizontal on screen)
+    std::atomic<uint32_t> m_nx{ 0 }; ///< Last published image width, readable outside the raw image lock.
 
-    uint32_t m_ny{ 0 }; ///< Size of the image in pixels in the y direction (vertical on screen)
+    std::atomic<uint32_t> m_ny{ 0 }; ///< Last published image height, readable outside the raw image lock.
 
-    size_t m_typeSize{ 0 }; ///< Native bytes per pixel of the last accepted frame, or zero before the first frame.
+    std::atomic<size_t> m_typeSize{
+        0 }; ///< Native bytes per pixel of the last accepted frame, or zero before the first frame.
 
-    char *m_data{ nullptr }; ///< Pointer to the image data
+    std::unique_ptr<char[]> m_data; ///< Owned frame buffer, accessed with the raw image lock held.
 
-    bool m_imageAttached{ false }; ///< Flag denoting whether or not we are attached to the stream.
+    std::atomic<bool> m_imageAttached{ false }; ///< Whether a decoded frame is currently available.
 
     uint64_t m_cnt0{ 0 }; ///< Current frame number
 
@@ -59,19 +62,20 @@ struct mzmqImage : public rtimvImage
     /// Counts how many times the Age has been updated
     int m_age_counter{ 0 };
 
-    zmq::context_t *m_ZMQ_context{ nullptr }; ///< The ZeroMQ context, allocated on construction.
+    zmq::context_t m_zmqContext{ 1 }; ///< Context used by the receiver and interrupted before joining it.
 
-    bool m_timeToDie{ false }; ///< Flag to signal the imageThreadExec main loop to exit and clean up.
+    std::atomic<bool> m_timeToDie{ false }; ///< Requests that the receiver stop and release its socket.
 
     std::thread m_thread; ///< The thread for the milkzmq client connection
 
   public:
+    /// Require callers to supply the image-access mutex.
     mzmqImage() = delete;
 
     /// Only c'tor
     mzmqImage( std::mutex *mut /**< [in] Mutex protecting access to the published image. */ );
 
-    /// Destructor, cleans up the zmq context and allocate memory.
+    /// Interrupt and join the receiver before destroying its context or frame storage.
     ~mzmqImage();
 
     /// Set the image key to a shared memory image name
@@ -89,10 +93,10 @@ struct mzmqImage : public rtimvImage
     /// Get the current shared memory name, same as key.
     std::string imageName();
 
-    /// Set the default server address or name.
+    /// Set the default server address or name before starting the receiver.
     void imageServer( const std::string &server /**< [in] the new default server */ );
 
-    /// Set the default server port.
+    /// Set the default server port before starting the receiver.
     void imagePort( int port /**< [in] the new default port */ );
 
   private:
@@ -172,7 +176,8 @@ struct mzmqImage : public rtimvImage
 
   public:
     /// Get the value at pixel n as a float.
-    /** The linear index n is determined by n = y * nx() + x where (x,y) is the pixel coordinate.
+    /** The caller holds the image-access mutex while checking validity, dimensions, and pixels.
+     * The linear index n is determined by n = y * nx() + x where (x,y) is the pixel coordinate.
      *
      * \returns the value of the pixel
      */
@@ -181,13 +186,13 @@ struct mzmqImage : public rtimvImage
   protected:
     /*** Real time frames per second ***/
 
-    double m_imageTime{ 0 }; ///< The current image time.
+    std::atomic<double> m_imageTime{ 0 }; ///< Last published image timestamp, readable outside the raw image lock.
 
     double m_fpsTime0{ 0 }; ///< The reference time for calculate f.p.s.
 
     uint64_t m_fpsFrame0{ 0 }; ///< The reference frame number for calculaiting f.p.s.
 
-    float m_fpsEst{ 0 }; ///< The current f.p.s. estimate.
+    std::atomic<float> m_fpsEst{ 0 }; ///< Latest frame rate estimate, readable outside the raw image lock.
 
     /// Update the f.p.s. estimate from the current timestamp and frame numbers.
     void update_fps();

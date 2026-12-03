@@ -105,19 +105,26 @@ pixelAccessor accessorForType( uint8_t type /**< [in] Frame pixel type code. */ 
 
 mzmqImage::mzmqImage( std::mutex *mut ) : rtimvImage( mut )
 {
-    m_ZMQ_context = new zmq::context_t( 1 );
 }
 
 mzmqImage::~mzmqImage()
 {
     m_timeToDie = true;
 
-    if( m_ZMQ_context )
-        delete m_ZMQ_context;
+    if( m_thread.joinable() )
+    {
+        m_zmqContext.shutdown();
+        m_thread.join();
+    }
 }
 
 int mzmqImage::imageKey( const std::string &sn )
 {
+    if( m_thread.joinable() )
+    {
+        return -1;
+    }
+
     m_imageKey = sn;
 
     size_t ats = sn.find( '@' );
@@ -170,14 +177,7 @@ int mzmqImage::imageKey( const std::string &sn )
         }
     }
 
-    // start thread here.
-
-    if( imageThreadStart() != 0 )
-    {
-        exit( 0 );
-    }
-
-    return 0;
+    return imageThreadStart();
 }
 
 std::string mzmqImage::imageKey()
@@ -192,12 +192,18 @@ std::string mzmqImage::imageName()
 
 void mzmqImage::imageServer( const std::string &server )
 {
-    m_server = server;
+    if( !m_thread.joinable() )
+    {
+        m_server = server;
+    }
 }
 
 void mzmqImage::imagePort( int port )
 {
-    m_port = port;
+    if( !m_thread.joinable() )
+    {
+        m_port = port;
+    }
 }
 
 void mzmqImage::timeout( int to )
@@ -232,11 +238,27 @@ double mzmqImage::imageTime()
 
 void mzmqImage::internal_imageThreadStart( mzmqImage *mi )
 {
-    mi->imageThreadExec();
+    try
+    {
+        mi->imageThreadExec();
+    }
+    catch( const std::exception &error )
+    {
+        if( !mi->m_timeToDie )
+        {
+            std::cerr << "milkzmq receiver for " << mi->m_imageName << " stopped: " << error.what() << '\n';
+        }
+    }
+    mi->detach();
 }
 
 int mzmqImage::imageThreadStart()
 {
+    if( m_thread.joinable() )
+    {
+        return -1;
+    }
+
     try
     {
         m_thread = std::thread( internal_imageThreadStart, this );
@@ -274,7 +296,7 @@ void mzmqImage::imageThreadExec()
     // Outer loop, which will periodically refresh the subscription if needed.
     while( !m_timeToDie )
     {
-        zmq::socket_t subscriber( *m_ZMQ_context, ZMQ_CLIENT );
+        zmq::socket_t subscriber( m_zmqContext, ZMQ_CLIENT );
 
 #if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
         subscriber.set( zmq::sockopt::rcvtimeo, 1000 );
@@ -445,14 +467,13 @@ void mzmqImage::imageThreadExec()
 
                 if( !m_data || m_nx != format.m_width || m_ny != format.m_height || m_typeSize != elementBytes )
                 {
-                    auto *data = new( std::nothrow ) char[frameBytes];
+                    std::unique_ptr<char[]> data( new( std::nothrow ) char[frameBytes] );
                     if( !data )
                         continue;
-                    delete[] m_data;
-                    m_data = data;
+                    m_data = std::move( data );
                 }
 
-                std::memcpy( m_data, decoder->raw_buffer, frameBytes );
+                std::memcpy( m_data.get(), decoder->raw_buffer, frameBytes );
                 m_nx = format.m_width;
                 m_ny = format.m_height;
                 m_typeSize = elementBytes;
@@ -521,8 +542,6 @@ void mzmqImage::imageThreadExec()
 
     } // outer loop (checking stale connections)
 
-    detach();
-
 } // mzmqImage::imageThreadExec()
 
 int mzmqImage::update()
@@ -588,26 +607,19 @@ void mzmqImage::detach()
     std::lock_guard<std::mutex> guard( *m_accessMutex );
 
     m_imageAttached = false;
-    if( m_data )
-        delete m_data;
-    m_data = nullptr;
+    m_data.reset();
 
     m_lastCnt0 = -1;
 }
 
 bool mzmqImage::valid()
 {
-    if( m_data && m_imageAttached )
-    {
-        return true;
-    }
-
-    return false;
+    return m_imageAttached;
 }
 
 float mzmqImage::pixel( size_t n )
 {
-    return pixget( m_data, n );
+    return pixget( m_data.get(), n );
 }
 
 void mzmqImage::update_fps()
