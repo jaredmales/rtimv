@@ -8,6 +8,7 @@
 #include "rtimvLog.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -22,7 +23,7 @@ std::string image0OrUnknown( rtimvServerThread *imageTh )
         return "unknown";
     }
 
-    std::string im0 = imageTh->imageName( 0 );
+    std::string im0 = imageTh->imageState().m_sources[0].m_key;
     if( im0.empty() )
     {
         return "unknown";
@@ -255,41 +256,101 @@ struct rpcActivityGuard
         }
     }
 };
+
+/// Runs a unary RPC on the Qt thread that owns the session's image state.
+class imageRpcReactor final : public grpc::ServerUnaryReactor
+{
+  public:
+    /// Register the session before the dispatcher releases the client registry lock.
+    explicit imageRpcReactor( rtimvServerThread *session /**< [in] Session protected by the registry lock. */ )
+        : m_session( session )
+    {
+        m_session->rpcBegin();
+    }
+
+    /// Invoke a queued operation and initiate completion exactly once.
+    void run( const std::function<Status( rtimvServerThread * )> &operation /**< [in] Operation to run. */ )
+    {
+        Status status;
+        if( m_cancelled.load( std::memory_order_acquire ) )
+        {
+            status = Status( grpc::CANCELLED, "image request cancelled" );
+        }
+        else
+        {
+            try
+            {
+                if( m_session->asleep() )
+                {
+                    m_session->wakeup();
+                }
+                status = operation( m_session );
+            }
+            catch( const std::exception &error )
+            {
+                status = Status( grpc::INTERNAL, error.what() );
+            }
+        }
+        Finish( status );
+    }
+
+  private:
+    /// Record cancellation so the queued operation can skip its work.
+    void OnCancel() override
+    {
+        m_cancelled.store( true, std::memory_order_release );
+    }
+
+    /// Release the session after gRPC finishes using the request, response, and reactor.
+    void OnDone() override
+    {
+        m_session->rpcEnd();
+        delete this;
+    }
+
+    rtimvServerThread *m_session; ///< Session held active through the completion callback.
+
+    std::atomic<bool> m_cancelled{ false }; ///< Cancellation received while the operation was queued or running.
+};
 } // namespace
 
-// The boilerplate preparation for responding to an rpc
-#define PREPARE_RPC_REACTOR                                                                                            \
-    ServerUnaryReactor *reactor = context->DefaultReactor();                                                           \
-                                                                                                                       \
-    /* We need a shared lock b/c we access the thread */                                                               \
-    sharedLockT slock( m_clientMutex );                                                                                \
-                                                                                                                       \
-    auto clientIt = m_clients.find( context->peer() );                                                                 \
-    if( clientIt == m_clients.end() )                                                                                  \
-    {                                                                                                                  \
-        reactor->Finish( grpc::Status( grpc::FAILED_PRECONDITION, "not configured" ) );                                \
-        return reactor;                                                                                                \
-    }                                                                                                                  \
-                                                                                                                       \
-    rtimvServerThread *imageTh = clientIt->second;                                                                     \
-                                                                                                                       \
-    if( imageTh == nullptr ) /* Something has gone wrong. Here we expect the client to reconnect */                    \
-    {                                                                                                                  \
-        reactor->Finish( grpc::Status( grpc::FAILED_PRECONDITION, "reconnect" ) );                                     \
-        return reactor;                                                                                                \
-    }                                                                                                                  \
-                                                                                                                       \
-    imageTh->lastRequest( -1 ); /* sets to now */                                                                      \
-                                                                                                                       \
-    if( imageTh->asleep() )                                                                                            \
-    {                                                                                                                  \
-        imageTh->emit_awaken();                                                                                        \
-    }                                                                                                                  \
-                                                                                                                       \
-    imageTh->rpcBegin();                                                                                               \
-    rpcActivityGuard rpcGuard( imageTh );                                                                              \
-                                                                                                                       \
-    slock.unlock();
+ServerUnaryReactor *rtimvServer::dispatchImageRpc( CallbackServerContext *context,
+                                                   std::function<Status( rtimvServerThread * )> operation )
+{
+    rtimvServerThread *session = nullptr;
+    imageRpcReactor *reactor = nullptr;
+    { // mutex scope
+        sharedLockT lock( m_clientMutex );
+        auto client = m_clients.find( context->peer() );
+        if( client == m_clients.end() || client->second == nullptr )
+        {
+            auto *failure = context->DefaultReactor();
+            failure->Finish(
+                Status( grpc::FAILED_PRECONDITION, client == m_clients.end() ? "not configured" : "reconnect" ) );
+            return failure;
+        }
+
+        session = client->second;
+        session->lastRequest( -1 );
+        reactor = new imageRpcReactor( session );
+    }
+
+    const bool queued = QMetaObject::invokeMethod(
+        session, [reactor, operation = std::move( operation )]() { reactor->run( operation ); }, Qt::QueuedConnection );
+    if( !queued )
+    {
+        reactor->Finish( Status( grpc::UNAVAILABLE, "image session is unavailable" ) );
+    }
+    return reactor;
+}
+
+rtimvServer::configSpec::configSpec( const std::string &uri, const remote_rtimv::Config *config ) : m_uri( uri )
+{
+    if( config )
+    {
+        m_config = *config;
+    }
+}
 
 rtimvServer::rtimvServer( int argc, char **argv, QObject *Parent ) : QObject( Parent )
 {
@@ -552,10 +613,15 @@ void rtimvServer::startServer()
             }
             else
             {
-                imageTh->prunePendingImageRequests( m_waitTimeout );
-
-                double slr = imageTh->sinceLastRequest();
-                size_t pendingRequests = imageTh->pendingImageRequests();
+                const double slr = imageTh->sinceLastRequest();
+                const size_t pendingRequests = imageTh->pendingImageRequests();
+                if( pendingRequests > 0 )
+                {
+                    QMetaObject::invokeMethod(
+                        imageTh,
+                        [imageTh, timeout = m_waitTimeout]() { imageTh->prunePendingImageRequests( timeout ); },
+                        Qt::QueuedConnection );
+                }
 
                 if( slr > m_clientDisconnect )
                 {
@@ -606,12 +672,6 @@ void rtimvServer::startServer()
                     if( pendingRequests == 0 && imageTh->rpcActive() == 0 && !imageTh->asleep() )
                     {
                         imageTh->emit_gotosleep();
-                        std::cout << rtimv::formatServerLogMessage( m_calledName,
-                                                                    m_logAppName,
-                                                                    client->first,
-                                                                    image0OrUnknown( imageTh ),
-                                                                    "put to sleep" )
-                                  << '\n';
                     }
                 }
             }
@@ -710,283 +770,314 @@ ServerUnaryReactor *rtimvServer::SetColorbar( CallbackServerContext *context,
                                               const remote_rtimv::ColorbarRequest *request,
                                               remote_rtimv::ColorbarResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    rtimv::colorbar cb = rtimv::grpc2colorbar( request->colorbar() );
+                                 rtimv::colorbar cb = rtimv::grpc2colorbar( request->colorbar() );
 
-    if( cb != static_cast<rtimv::colorbar>( -1 ) )
-    {
-        imageTh->mtxUL_load_colorbar( cb, request->update() );
-    }
-    else
-    {
-        reactor->Finish( grpc::Status( grpc::INVALID_ARGUMENT, "invalid color bar" ) );
-        return reactor;
-    }
+                                 if( cb != static_cast<rtimv::colorbar>( -1 ) )
+                                 {
+                                     imageTh->mtxUL_load_colorbar( cb, request->update() );
+                                 }
+                                 else
+                                 {
+                                     return grpc::Status( grpc::INVALID_ARGUMENT, "invalid color bar" );
+                                 }
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetColormode( CallbackServerContext *context,
                                                const remote_rtimv::ColormodeRequest *request,
                                                remote_rtimv::ColormodeResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    rtimv::colormode cm = rtimv::grpc2colormode( request->colormode() );
+                                 rtimv::colormode cm = rtimv::grpc2colormode( request->colormode() );
 
-    if( cm != static_cast<rtimv::colormode>( -1 ) )
-    {
-        imageTh->mtxUL_colormode( cm );
+                                 if( cm != static_cast<rtimv::colormode>( -1 ) )
+                                 {
+                                     imageTh->mtxUL_colormode( cm );
 
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
-    else
-    {
-        imageTh->mtxUL_colormode( rtimv::colormode::minmaxglobal );
-        reactor->Finish( grpc::Status( grpc::INVALID_ARGUMENT, "invalid color mode" ) );
-        return reactor;
-    }
+                                     return Status::OK;
+                                 }
+                                 else
+                                 {
+                                     imageTh->mtxUL_colormode( rtimv::colormode::minmaxglobal );
+                                     return grpc::Status( grpc::INVALID_ARGUMENT, "invalid color mode" );
+                                 }
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetColorstretch( CallbackServerContext *context,
                                                   const remote_rtimv::ColorstretchRequest *request,
                                                   remote_rtimv::ColorstretchResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    rtimv::stretch cs = rtimv::grpc2stretch( request->colorstretch() );
+                                 rtimv::stretch cs = rtimv::grpc2stretch( request->colorstretch() );
 
-    if( cs != static_cast<rtimv::stretch>( -1 ) )
-    {
-        imageTh->stretch( cs );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
-    else
-    {
-        reactor->Finish( grpc::Status( grpc::INVALID_ARGUMENT, "invalid color stretch" ) );
-        return reactor;
-    }
+                                 if( cs != static_cast<rtimv::stretch>( -1 ) )
+                                 {
+                                     imageTh->stretch( cs );
+                                     return Status::OK;
+                                 }
+                                 else
+                                 {
+                                     return grpc::Status( grpc::INVALID_ARGUMENT, "invalid color stretch" );
+                                 }
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetMinScale( CallbackServerContext *context,
                                               const remote_rtimv::ScaleRequest *request,
                                               remote_rtimv::ScaleResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->minScaleData( request->value() );
+                                 imageTh->minScaleData( request->value() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetMaxScale( CallbackServerContext *context,
                                               const remote_rtimv::ScaleRequest *request,
                                               remote_rtimv::ScaleResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->maxScaleData( request->value() );
+                                 imageTh->maxScaleData( request->value() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetImageTimeout( CallbackServerContext *context,
                                                   const remote_rtimv::ImageTimeoutRequest *request,
                                                   remote_rtimv::ImageTimeoutResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->setImageTimeout( request->timeout() );
+                                 imageTh->imageTimeout( request->timeout() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetQuality( CallbackServerContext *context,
                                              const remote_rtimv::QualityRequest *request,
                                              remote_rtimv::QualityResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->quality( request->quality() );
+                                 imageTh->quality( request->quality() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::Restretch( CallbackServerContext *context,
                                             const remote_rtimv::RestretchRequest *request,
                                             remote_rtimv::RestretchResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( request );
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( request );
+                                 static_cast<void>( reply );
 
-    imageTh->mtxUL_reStretch();
+                                 imageTh->mtxUL_reStretch();
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetAutoscale( CallbackServerContext *context,
                                                const remote_rtimv::AutoscaleRequest *request,
                                                remote_rtimv::AutoscaleResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->mtxUL_autoScale( request->autoscale() );
+                                 imageTh->mtxUL_autoScale( request->autoscale() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetSubDark( CallbackServerContext *context,
                                              const remote_rtimv::SubDarkRequest *request,
                                              remote_rtimv::SubDarkResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->subtractDark( request->subtract_dark() );
+                                 imageTh->subtractDark( request->subtract_dark() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetApplyMask( CallbackServerContext *context,
                                                const remote_rtimv::ApplyMaskRequest *request,
                                                remote_rtimv::ApplyMaskResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->applyMask( request->apply_mask() );
+                                 imageTh->applyMask( request->apply_mask() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetApplySatMask( CallbackServerContext *context,
                                                   const remote_rtimv::ApplySatMaskRequest *request,
                                                   remote_rtimv::ApplySatMaskResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->applySatMask( request->apply_sat_mask() );
+                                 imageTh->applySatMask( request->apply_sat_mask() );
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetHPFilter( CallbackServerContext *context,
                                               const remote_rtimv::HPFilterRequest *request,
                                               remote_rtimv::HPFilterResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    rtimv::hpFilter filter = rtimv::grpc2hpFilter( request->hp_filter() );
+                                 rtimv::hpFilter filter = rtimv::grpc2hpFilter( request->hp_filter() );
 
-    if( filter != static_cast<rtimv::hpFilter>( -1 ) )
-    {
-        imageTh->hpFilter( filter );
-        reactor->Finish( Status::OK );
-    }
-    else
-    {
-        reactor->Finish( grpc::Status( grpc::INVALID_ARGUMENT, "invalid HP filter" ) );
-    }
-
-    return reactor;
+                                 if( filter != static_cast<rtimv::hpFilter>( -1 ) )
+                                 {
+                                     imageTh->hpFilter( filter );
+                                     return Status::OK;
+                                 }
+                                 else
+                                 {
+                                     return grpc::Status( grpc::INVALID_ARGUMENT, "invalid HP filter" );
+                                 }
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetHPFW( CallbackServerContext *context,
                                           const remote_rtimv::FilterWidthRequest *request,
                                           remote_rtimv::FilterWidthResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->hpfFW( request->width() );
+                                 imageTh->hpfFW( request->width() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetApplyHPFilter( CallbackServerContext *context,
                                                    const remote_rtimv::ApplyFilterRequest *request,
                                                    remote_rtimv::ApplyFilterResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->applyHPFilter( request->apply_filter() );
+                                 imageTh->applyHPFilter( request->apply_filter() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetLPFilter( CallbackServerContext *context,
                                               const remote_rtimv::LPFilterRequest *request,
                                               remote_rtimv::LPFilterResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    rtimv::lpFilter filter = rtimv::grpc2lpFilter( request->lp_filter() );
+                                 rtimv::lpFilter filter = rtimv::grpc2lpFilter( request->lp_filter() );
 
-    if( filter != static_cast<rtimv::lpFilter>( -1 ) )
-    {
-        imageTh->lpFilter( filter );
-        reactor->Finish( Status::OK );
-    }
-    else
-    {
-        reactor->Finish( grpc::Status( grpc::INVALID_ARGUMENT, "invalid LP filter" ) );
-    }
-
-    return reactor;
+                                 if( filter != static_cast<rtimv::lpFilter>( -1 ) )
+                                 {
+                                     imageTh->lpFilter( filter );
+                                     return Status::OK;
+                                 }
+                                 else
+                                 {
+                                     return grpc::Status( grpc::INVALID_ARGUMENT, "invalid LP filter" );
+                                 }
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetLPFW( CallbackServerContext *context,
                                           const remote_rtimv::FilterWidthRequest *request,
                                           remote_rtimv::FilterWidthResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->lpfFW( request->width() );
+                                 imageTh->lpfFW( request->width() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetApplyLPFilter( CallbackServerContext *context,
                                                    const remote_rtimv::ApplyFilterRequest *request,
                                                    remote_rtimv::ApplyFilterResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    imageTh->applyLPFilter( request->apply_filter() );
+                                 imageTh->applyLPFilter( request->apply_filter() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::Ping( CallbackServerContext *context,
@@ -1042,11 +1133,6 @@ ServerUnaryReactor *rtimvServer::ImagePlease( CallbackServerContext *context,
 
     imageTh->lastRequest( -1 );
 
-    if( imageTh->asleep() )
-    {
-        imageTh->emit_awaken();
-    }
-
     ServerUnaryReactor *reactor = imageTh->newImagePleaseReactor( reply, *request );
 
     return reactor;
@@ -1056,350 +1142,339 @@ ServerUnaryReactor *rtimvServer::SetGlobalStats( CallbackServerContext *context,
                                                  const remote_rtimv::GlobalStatsRequest *request,
                                                  remote_rtimv::GlobalStatsResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->mtxUL_globalStats( request->enabled(), request->use_mask() );
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 imageTh->mtxUL_globalStats( request->enabled(), request->use_mask() );
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::SetApplyMTF( CallbackServerContext *context,
                                               const remote_rtimv::ApplyMTFRequest *request,
                                               remote_rtimv::ApplyMTFResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->applyMTF( request->apply_mtf() );
+                                 imageTh->applyMTF( request->apply_mtf() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::UpdateCube( CallbackServerContext *context,
                                              const remote_rtimv::UpdateCubeRequest *request,
                                              remote_rtimv::UpdateCubeResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( request );
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( request );
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->updateCube();
+                                 imageTh->updateCube();
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::CubeDir( CallbackServerContext *context,
                                           const remote_rtimv::CubeDirRequest *request,
                                           remote_rtimv::CubeDirResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->cubeDir( request->dir() );
+                                 imageTh->cubeDir( request->dir() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::CubeFrame( CallbackServerContext *context,
                                             const remote_rtimv::CubeFrameRequest *request,
                                             remote_rtimv::CubeFrameResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->cubeFrame( request->frame() );
+                                 imageTh->cubeFrame( request->frame() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::CubeFrameDelta( CallbackServerContext *context,
                                                  const remote_rtimv::CubeFrameDeltaRequest *request,
                                                  remote_rtimv::CubeFrameDeltaResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( reply );
 
-    if( !imageTh->connected() )
-    {
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( !imageTh->connected() )
+                                 {
+                                     return Status::OK;
+                                 }
 
-    imageTh->cubeFrameDelta( request->delta() );
+                                 imageTh->cubeFrameDelta( request->delta() );
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *
 rtimvServer::GetPixel( CallbackServerContext *context, const remote_rtimv::Coord *request, remote_rtimv::Pixel *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 float value = 0;
+                                 reply->set_valid( imageTh->readPixel( request->x(), request->y(), value ) );
+                                 reply->set_value( value );
 
-    // Check if image has been found
-    if( !imageTh->connected() )
-    {
-        reply->set_valid( false );
-        reply->set_value( 0 );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
-
-    uint32_t x = request->x();
-    uint32_t y = request->y();
-
-    if( x > imageTh->nx() - 1 || y > imageTh->ny() - 1 )
-    {
-        reply->set_valid( false );
-        reply->set_value( 0 );
-        reactor->Finish( Status::OK ); // maybe send something else?
-        return reactor;
-    }
-
-    float val = imageTh->calPixel( x, y );
-
-    reply->set_valid( true );
-    reply->set_value( val );
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::GetImageName( CallbackServerContext *context,
                                                const remote_rtimv::ImageNameRequest *request,
                                                remote_rtimv::ImageNameResponse *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 uint32_t n = request->image();
+                                 if( n >= 4 )
+                                 {
+                                     reply->set_valid( false );
+                                     reply->set_name( "" );
+                                     return Status::OK;
+                                 }
 
-    uint32_t n = request->image();
-    if( n >= 4 )
-    {
-        reply->set_valid( false );
-        reply->set_name( "" );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 reply->set_valid( true );
+                                 reply->set_name( imageTh->imageName( n ) );
 
-    reply->set_valid( true );
-    reply->set_name( imageTh->imageName( n ) );
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::GetInfo( CallbackServerContext *context,
                                           const remote_rtimv::InfoRequest *request,
                                           remote_rtimv::InfoResponse *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 uint32_t n = request->image();
+                                 std::vector<std::string> info = imageTh->info( n );
+                                 if( info.size() == 0 )
+                                 {
+                                     reply->set_valid( false );
+                                 }
+                                 else
+                                 {
+                                     reply->set_valid( true );
+                                     for( size_t i = 0; i < info.size(); ++i )
+                                     {
+                                         reply->add_info( info[i] );
+                                     }
+                                 }
 
-    uint32_t n = request->image();
-    std::vector<std::string> info = imageTh->info( n );
-    if( info.size() == 0 )
-    {
-        reply->set_valid( false );
-    }
-    else
-    {
-        reply->set_valid( true );
-        for( size_t i = 0; i < info.size(); ++i )
-        {
-            reply->add_info( info[i] );
-        }
-    }
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::GetAges( CallbackServerContext *context,
                                           const remote_rtimv::AgesRequest *request,
                                           remote_rtimv::AgesResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( request );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( request );
 
-    const double now = mx::sys::get_curr_time();
-    for( size_t n = 0; n < 4; ++n )
-    {
-        remote_rtimv::ImageAge *age = reply->add_ages();
-        if( imageTh->imageValid( n ) )
-        {
-            const double imageTime = imageTh->imageTime( n );
-            if( std::isfinite( imageTime ) && imageTime > 0 )
-            {
-                age->set_valid( true );
-                age->set_seconds( std::max( 0.0, now - imageTime ) );
-            }
-        }
-    }
+                                 const double now = mx::sys::get_curr_time();
+                                 for( size_t n = 0; n < 4; ++n )
+                                 {
+                                     remote_rtimv::ImageAge *age = reply->add_ages();
+                                     if( imageTh->imageValid( n ) )
+                                     {
+                                         const double imageTime = imageTh->imageTime( n );
+                                         if( std::isfinite( imageTime ) && imageTime > 0 )
+                                         {
+                                             age->set_valid( true );
+                                             age->set_seconds( std::max( 0.0, now - imageTime ) );
+                                         }
+                                     }
+                                 }
 
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::GetImageNo( CallbackServerContext *context,
                                              const remote_rtimv::ImageNoRequest *request,
                                              remote_rtimv::ImageNoResponse *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 // Check if image has been found
+                                 if( !imageTh->connected() )
+                                 {
+                                     reply->set_valid( false );
+                                     reply->set_no( 0 );
+                                     return Status::OK;
+                                 }
 
-    // Check if image has been found
-    if( !imageTh->connected() )
-    {
-        reply->set_valid( false );
-        reply->set_no( 0 );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 uint32_t n = request->image();
+                                 if( n >= imageTh->nz() )
+                                 {
+                                     reply->set_valid( false );
+                                     reply->set_no( 0 );
+                                     return Status::OK;
+                                 }
 
-    uint32_t n = request->image();
-    if( n >= imageTh->nz() )
-    {
-        reply->set_valid( false );
-        reply->set_no( 0 );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 reply->set_valid( true );
+                                 reply->set_no( imageTh->imageNo( n ) );
 
-    reply->set_valid( true );
-    reply->set_no( imageTh->imageNo( n ) );
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::ColorBox( CallbackServerContext *context,
                                            const remote_rtimv::Box *request,
                                            remote_rtimv::MinvalMaxval *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 // Check if image has been found
+                                 if( !imageTh->connected() )
+                                 {
+                                     reply->set_valid( false );
+                                     reply->set_min( 0 );
+                                     reply->set_max( 0 );
+                                     return Status::OK;
+                                 }
 
-    // Check if image has been found
-    if( !imageTh->connected() )
-    {
-        reply->set_valid( false );
-        reply->set_min( 0 );
-        reply->set_max( 0 );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 imageTh->colorBox_i0( request->upper_left().x() );
+                                 imageTh->colorBox_j0( request->upper_left().y() );
 
-    imageTh->colorBox_i0( request->upper_left().x() );
-    imageTh->colorBox_j0( request->upper_left().y() );
+                                 imageTh->colorBox_i1( request->lower_right().x() );
+                                 imageTh->colorBox_j1( request->lower_right().y() );
 
-    imageTh->colorBox_i1( request->lower_right().x() );
-    imageTh->colorBox_j1( request->lower_right().y() );
+                                 imageTh->mtxUL_colormode( rtimv::colormode::minmaxbox );
 
-    imageTh->mtxUL_colormode( rtimv::colormode::minmaxbox );
+                                 reply->set_valid( true );
+                                 reply->set_min( imageTh->colorBox_min() );
+                                 reply->set_max( imageTh->colorBox_max() );
 
-    reply->set_valid( true );
-    reply->set_min( imageTh->colorBox_min() );
-    reply->set_max( imageTh->colorBox_max() );
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::Recolor( CallbackServerContext *context,
                                           const remote_rtimv::RecolorRequest *request,
                                           remote_rtimv::RecolorResponse *reply )
 {
-    PREPARE_RPC_REACTOR
-    static_cast<void>( request );
-    static_cast<void>( reply );
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 static_cast<void>( request );
+                                 static_cast<void>( reply );
 
-    imageTh->mtxUL_recolor();
+                                 imageTh->mtxUL_recolor();
 
-    reactor->Finish( Status::OK ); // maybe send something else?
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 ServerUnaryReactor *rtimvServer::StatsBox( CallbackServerContext *context,
                                            const remote_rtimv::Box *request,
                                            remote_rtimv::StatsValues *reply )
 {
-    PREPARE_RPC_REACTOR
+    return dispatchImageRpc( context,
+                             [request, reply]( rtimvServerThread *imageTh )
+                             {
+                                 if( !imageTh->connected() )
+                                 {
+                                     reply->set_valid( false );
+                                     return Status::OK;
+                                 }
 
-    if( !imageTh->connected() )
-    {
-        reply->set_valid( false );
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 if( request->lower_right().x() <= request->upper_left().x() ||
+                                     request->lower_right().y() <= request->upper_left().y() )
+                                 {
+                                     imageTh->statsBox( false );
+                                     reply->set_valid( true );
+                                     reply->set_i0( imageTh->statsBox_i0() );
+                                     reply->set_i1( imageTh->statsBox_i1() );
+                                     reply->set_j0( imageTh->statsBox_j0() );
+                                     reply->set_j1( imageTh->statsBox_j1() );
+                                     reply->set_min( imageTh->statsBox_min() );
+                                     reply->set_max( imageTh->statsBox_max() );
+                                     reply->set_mean( imageTh->statsBox_mean() );
+                                     reply->set_median( imageTh->statsBox_median() );
 
-    if( request->lower_right().x() <= request->upper_left().x() ||
-        request->lower_right().y() <= request->upper_left().y() )
-    {
-        imageTh->statsBox( false );
-        reply->set_valid( true );
-        reply->set_i0( imageTh->statsBox_i0() );
-        reply->set_i1( imageTh->statsBox_i1() );
-        reply->set_j0( imageTh->statsBox_j0() );
-        reply->set_j1( imageTh->statsBox_j1() );
-        reply->set_min( imageTh->statsBox_min() );
-        reply->set_max( imageTh->statsBox_max() );
-        reply->set_mean( imageTh->statsBox_mean() );
-        reply->set_median( imageTh->statsBox_median() );
+                                     return Status::OK;
+                                 }
 
-        reactor->Finish( Status::OK );
-        return reactor;
-    }
+                                 imageTh->statsBox_i0( request->upper_left().x() );
+                                 imageTh->statsBox_j0( request->upper_left().y() );
+                                 imageTh->statsBox_i1( request->lower_right().x() );
+                                 imageTh->statsBox_j1( request->lower_right().y() );
+                                 imageTh->statsBox( true );
+                                 imageTh->mtxUL_calcStatsBox();
 
-    imageTh->statsBox_i0( request->upper_left().x() );
-    imageTh->statsBox_j0( request->upper_left().y() );
-    imageTh->statsBox_i1( request->lower_right().x() );
-    imageTh->statsBox_j1( request->lower_right().y() );
-    imageTh->statsBox( true );
-    imageTh->mtxUL_calcStatsBox();
+                                 reply->set_valid( true );
+                                 reply->set_i0( imageTh->statsBox_i0() );
+                                 reply->set_i1( imageTh->statsBox_i1() );
+                                 reply->set_j0( imageTh->statsBox_j0() );
+                                 reply->set_j1( imageTh->statsBox_j1() );
+                                 reply->set_min( imageTh->statsBox_min() );
+                                 reply->set_max( imageTh->statsBox_max() );
+                                 reply->set_mean( imageTh->statsBox_mean() );
+                                 reply->set_median( imageTh->statsBox_median() );
 
-    reply->set_valid( true );
-    reply->set_i0( imageTh->statsBox_i0() );
-    reply->set_i1( imageTh->statsBox_i1() );
-    reply->set_j0( imageTh->statsBox_j0() );
-    reply->set_j1( imageTh->statsBox_j1() );
-    reply->set_min( imageTh->statsBox_min() );
-    reply->set_max( imageTh->statsBox_max() );
-    reply->set_mean( imageTh->statsBox_mean() );
-    reply->set_median( imageTh->statsBox_median() );
-
-    reactor->Finish( Status::OK );
-    return reactor;
+                                 return Status::OK;
+                             } );
 }
 
 void rtimvServer::doConfigure( const configSpec *cspec )

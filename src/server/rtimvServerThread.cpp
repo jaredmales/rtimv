@@ -109,7 +109,6 @@ rtimvServerThread::rtimvServerThread( const std::string &uri,
     m_imageTimeout = 100;
 
     connect( this, SIGNAL( gotosleep() ), this, SLOT( sleep() ) );
-    connect( this, SIGNAL( awaken() ), this, SLOT( wakeup() ) );
     connect( this, SIGNAL( servicePending() ), this, SLOT( servicePendingImageRequests() ), Qt::QueuedConnection );
     connect( m_foundation,
              &rtimvBaseObject::globalStatsUpdated,
@@ -289,20 +288,17 @@ void rtimvServerThread::mtxL_render( remote_rtimv::Image &reply,
     reply.set_image( renderedImage.constData(), renderedImage.size() );
 }
 
-void rtimvServerThread::setImageTimeout( int to )
+bool rtimvServerThread::readPixel( uint32_t x, uint32_t y, float &value )
 {
-    if( m_foundation == nullptr )
+    assert( QThread::currentThread() == thread() );
+    sharedLockT lock( m_calMutex );
+    if( !connected() || !m_calData || x >= m_nx || y >= m_ny )
     {
-        return;
+        return false;
     }
 
-    if( QThread::currentThread() == m_foundation->thread() )
-    {
-        m_foundation->imageTimeout( to );
-        return;
-    }
-
-    QMetaObject::invokeMethod( m_foundation, "imageTimeout", Qt::BlockingQueuedConnection, Q_ARG( int, to ) );
+    value = calPixel( x, y );
+    return true;
 }
 
 int rtimvServerThread::quality()
@@ -394,23 +390,6 @@ void rtimvServerThread::enqueueImageRequest( std::shared_ptr<pendingImageRequest
         return;
     }
 
-    if( !connected() )
-    {
-        if( request->m_reply != nullptr )
-        {
-            request->m_reply->set_status( remote_rtimv::IMAGE_STATUS_NO_IMAGE );
-            std::string *image = new std::string;
-            request->m_reply->set_allocated_image( image );
-        }
-
-        if( request->m_reactor != nullptr )
-        {
-            request->finish( grpc::Status::OK );
-        }
-
-        return;
-    }
-
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_pendingImageMutex );
         m_pendingImageRequests.push_back( std::move( request ) );
@@ -421,6 +400,8 @@ void rtimvServerThread::enqueueImageRequest( std::shared_ptr<pendingImageRequest
 
 void rtimvServerThread::prunePendingImageRequests( double timeoutSeconds )
 {
+    assert( QThread::currentThread() == thread() );
+
     std::deque<std::shared_ptr<pendingImageRequest>> cancelledRequests;
     std::deque<std::shared_ptr<pendingImageRequest>> timedOutRequests;
 
@@ -503,13 +484,20 @@ size_t rtimvServerThread::pendingImageRequests()
 
 void rtimvServerThread::servicePendingImageRequests()
 {
+    assert( QThread::currentThread() == thread() );
     m_servicePendingScheduled.store( false, std::memory_order_relaxed );
 
     std::shared_ptr<pendingImageRequest> request;
 
     prunePendingImageRequests( 0 );
 
-    if( !connected() || !m_responseDirty.load( std::memory_order_relaxed ) )
+    if( asleep() && pendingImageRequests() > 0 )
+    {
+        wakeup();
+    }
+
+    const bool hasImage = connected() && m_qim && !m_qim->isNull();
+    if( hasImage && !m_responseDirty.load( std::memory_order_relaxed ) )
     {
         return;
     }
@@ -540,6 +528,20 @@ void rtimvServerThread::servicePendingImageRequests()
         request->finish( grpc::Status::OK );
 
         schedulePendingImageService();
+        return;
+    }
+
+    if( !hasImage )
+    {
+        if( request->m_reply )
+        {
+            request->m_reply->set_status( remote_rtimv::IMAGE_STATUS_NO_IMAGE );
+        }
+        request->finish( grpc::Status::OK );
+        if( pendingImageRequests() > 0 )
+        {
+            schedulePendingImageService();
+        }
         return;
     }
 
@@ -698,13 +700,13 @@ void rtimvServerThread::emit_gotosleep()
     emit gotosleep();
 }
 
-void rtimvServerThread::emit_awaken()
-{
-    emit awaken();
-}
-
 void rtimvServerThread::sleep()
 {
+    if( asleep() || rpcActive() > 0 || pendingImageRequests() > 0 )
+    {
+        return;
+    }
+
     m_foundation->m_imageTimer.stop();
     m_asleep.store( true, std::memory_order_relaxed );
     std::cout << rtimv::formatServerLogMessage(

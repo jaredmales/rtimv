@@ -36,6 +36,7 @@ Follow these code style and documentation rules exactly.
 - Prefer calling `mtxUL_*` from UI/controller code.
 - Avoid passing mutex pointers through UI classes unless unavoidable.
 - In `rtimvClientBase`, never acquire `m_connectedMutex` while holding `m_asyncRpcMutex`; release RPC bookkeeping locks before reporting connection errors.
+- In `rtimvServer`, run image reads, mutations, and reply metadata collection on the session's Qt owner thread. Track each queued RPC as active through its gRPC completion callback.
 
 7) Header vs Source Placement
 - Keep non-trivial definitions out of headers.

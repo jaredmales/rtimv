@@ -117,6 +117,7 @@ class rtimvServerThread : public QThread, public rtimvBase
     void schedulePendingImageService();
 
   public:
+    /// Construct a client image session and save its startup settings.
     rtimvServerThread( const std::string &uri,                         /**< [in] client uri */
                        std::shared_ptr<std::vector<std::string>> argv, /**< [in] The argv vector. */
                        int defaultQuality,            /**< [in] default JPEG quality when not configured per image */
@@ -125,6 +126,7 @@ class rtimvServerThread : public QThread, public rtimvBase
                        QObject *parent = nullptr      /**< [in] [opt] the parent of this thread */
     );
 
+    /// Destroy a retired image session after its worker thread has finished.
     ~rtimvServerThread();
 
     /// Register server-thread-specific config options, including per-image JPEG quality.
@@ -133,45 +135,66 @@ class rtimvServerThread : public QThread, public rtimvBase
     /// Load server-thread-specific config values after the base image configuration is parsed.
     virtual void loadConfig();
 
+    /// Apply startup settings and start the image polling timer.
     void configure();
 
+    /// Return the current configuration result.
     int configured();
 
   signals:
+    /// Notify observers that an image has been rendered.
     void rendered();
 
   public:
-    /// Called on initial connection to the image stream, sets matching aspect ratio.
+    /// Record that the image source has produced its first frame.
     virtual void onConnect();
 
-    virtual void mtxL_postSetImsize( const uniqueLockT &lock );
+    /// Check the caller's exclusive lock after the frame dimensions change.
+    virtual void mtxL_postSetImsize( const uniqueLockT &lock /**< [in] Held calibration lock. */ );
 
+    /// Ignore viewer zoom changes in the headless image session.
     virtual void post_zoomLevel();
 
   public:
+    /// Recolor the current image while holding the calibration lock.
     void mtxUL_recolor();
 
+    /// Mark the recolored image ready to send after an exclusive update.
     virtual void mtxL_postRecolor( const uniqueLockT &lock /**<[in] a unique mutex lock which is locked*/ );
 
+    /// Mark the recolored image ready to send after a shared-lock update.
     virtual void mtxL_postRecolor( const sharedLockT &lock /**<[in] a shared mutex lock which is locked*/ );
 
+    /// Check the caller's lock after changing calibrated image data.
     virtual void mtxL_postChangeImdata( const sharedLockT &lock /**<[in] a shared mutex lock which is locked*/ );
 
-    virtual void mtxL_postColormode( rtimv::colormode m, const sharedLockT &lock );
+    /// Handle a color-mode update in the headless session.
+    virtual void mtxL_postColormode( rtimv::colormode m,     /**< [in] Selected color mode. */
+                                     const sharedLockT &lock /**< [in] Held calibration lock. */
+    );
 
-    /// Apply a new minimum image timeout on the Qt event thread.
-    void setImageTimeout( int to /**< [in] the new minimum image timeout in ms */ );
+    /// Read a calibrated pixel on the image owner thread after checking the buffer and bounds.
+    bool readPixel( uint32_t x,  /**< [in] Column in the image. */
+                    uint32_t y,  /**< [in] Row in the image. */
+                    float &value /**< [out] Calibrated value when the pixel is available. */
+    );
 
+    /// Return the current JPEG quality.
     int quality();
 
-    void quality( int q );
+    /// Set JPEG quality and schedule a fresh reply if quality changed.
+    void quality( int q /**< [in] JPEG quality, clamped to 0 through 100. */ );
 
+    /// Return the time of the most recent image-related request.
     double lastRequest();
 
-    void lastRequest( double lr );
+    /// Store the time of the most recent image-related request.
+    void lastRequest( double lr /**< [in] Request timestamp, or a negative value to use the current time. */ );
 
+    /// Return the elapsed time since the most recent image-related request.
     double sinceLastRequest();
 
+    /// Check whether the image timer is paused for idleness.
     bool asleep();
 
     /// Increment active RPC counter.
@@ -193,30 +216,31 @@ class rtimvServerThread : public QThread, public rtimvBase
                            const remote_rtimv::ImageRequest &options /**< [in] requested frame options */
     );
 
-    /// Drop cancelled pending requests and expire old ones.
+    /// Drop cancelled pending requests and expire old ones on the image owner thread.
     void prunePendingImageRequests( double timeoutSeconds /**< [in] timeout applied to queued requests in seconds */ );
 
     /// Get the number of queued pending ImagePlease requests.
     size_t pendingImageRequests();
 
   signals:
+    /// Schedule a pass over the waiting image requests.
     void servicePending();
 
+    /// Notify the owner thread that the session may be idle.
     void gotosleep();
 
-    void awaken();
-
   public:
+    /// Queue an idle notification from the reaper to the image owner thread.
     void emit_gotosleep();
-
-    void emit_awaken();
 
   public slots:
     /// Attempt to serve one pending ImagePlease request with the newest available response.
     void servicePendingImageRequests();
 
+    /// Pause the image timer if the session is still idle.
     void sleep();
 
+    /// Resume the image timer on the image owner thread.
     void wakeup();
 };
 
