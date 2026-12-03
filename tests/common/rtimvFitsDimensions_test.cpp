@@ -4,13 +4,17 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 
+#include <chrono>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "images/fitsDirectory.hpp"
@@ -63,10 +67,11 @@ int main( int argc,   /**< [in] Command-line argument count. */
         QTemporaryDir fixtures;
         require( fixtures.isValid(), "could not create the FITS fixture directory" );
         QDir root( fixtures.path() );
-        require( root.mkdir( "valid" ) && root.mkdir( "invalid" ), "could not create fixture subdirectories" );
+        require( root.mkdir( "valid" ) && root.mkdir( "invalid" ) && root.mkdir( "single" ),
+                 "could not create fixture subdirectories" );
         const auto cubePath = fixtures.filePath( "valid/a-cube.fits" );
         const auto imagePath = fixtures.filePath( "valid/b-image.fits" );
-        writeImage( cubePath, { 3, 2, 2 } );
+        writeImage( cubePath, { 3, 2, 3 } );
         writeImage( imagePath, { 3, 2 } );
         const auto fourAxes = fixtures.filePath( "invalid/a-four.fits" );
         const auto oneAxis = fixtures.filePath( "invalid/b-one.fits" );
@@ -83,11 +88,53 @@ int main( int argc,   /**< [in] Command-line argument count. */
 
         fitsImage cube( &access );
         cube.imageKey( cubePath.toStdString() );
-        require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.valid() && cube.nz() == 2 && cube.pixel( 5 ) == 6,
+        require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.valid() && cube.nz() == 3 && cube.pixel( 5 ) == 6,
                  "first cube plane did not load" );
         cube.imageNo( 1 );
         require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.pixel( 5 ) == 12,
                  "second cube plane used a wrong offset" );
+
+        cube.deltaImageNo( -10 );
+        require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.imageNo() == 0, "large negative step did not wrap" );
+        cube.deltaImageNo( 1 );
+        cube.deltaImageNo( 1 );
+        require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.imageNo() == 2, "queued cube steps did not accumulate" );
+        cube.deltaImageNo( std::numeric_limits<int32_t>::min() );
+        require( cube.update() == RTIMVIMAGE_IMUPDATE && cube.imageNo() == 0, "minimum signed step did not wrap" );
+
+        for( const auto &name : { "image.FITS", "image.fit", "image.FitS" } )
+        {
+            const auto path = fixtures.filePath( name );
+            writeImage( path, { 2, 2 } );
+            fitsImage image( &access );
+            require( image.imageKey( path.toStdString() ) == 0 && image.update() == RTIMVIMAGE_IMUPDATE &&
+                         image.pixel( 3 ) == 4,
+                     "valid FITS suffix did not load" );
+
+            image.imageTimeout( 1 );
+            require( QFile::remove( path ), "could not remove the live FITS fixture" );
+            require( image.update() == RTIMVIMAGE_NOUPDATE && !image.valid(), "removed FITS file remained attached" );
+            writeImage( path, { 2, 3 } );
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 1 );
+            while( !image.valid() && std::chrono::steady_clock::now() < deadline )
+            {
+                std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+                application.processEvents();
+            }
+            require( image.update() == RTIMVIMAGE_IMUPDATE && image.valid() && image.ny() == 3 && image.pixel( 5 ) == 6,
+                     "recreated FITS file was not reloaded" );
+        }
+
+        writeImage( fixtures.filePath( "single/frame.fits" ), { 2, 2 } );
+        fitsDirectory single( &access );
+        single.imageKey( fixtures.filePath( "single/" ).toStdString() );
+        require( single.update() == RTIMVIMAGE_IMUPDATE && single.valid() && single.imageNo() == 0 &&
+                     single.pixel( 3 ) == 4,
+                 "single-file directory did not display its first frame" );
+        require( single.update() == RTIMVIMAGE_NOUPDATE, "single-file directory reported an unchanged frame" );
+        require( root.rename( "single", "retired" ), "could not move the live FITS directory" );
+        require( single.update() == RTIMVIMAGE_NOUPDATE && !single.valid(),
+                 "removed FITS directory remained attached" );
 
         fitsDirectory directory( &access );
         directory.imageKey( fixtures.filePath( "valid/" ).toStdString() );

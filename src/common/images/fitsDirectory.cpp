@@ -5,6 +5,7 @@
 #include "fitsDirectory.hpp"
 #include "fitsImageDimensions.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <new>
 #include <utility>
@@ -89,61 +90,23 @@ uint32_t fitsDirectory::imageNo()
 
 void fitsDirectory::imageNo( uint32_t ino )
 {
-    if( ino > nz() - 1 )
-    {
-        m_nextImageNo = nz() - 1;
-    }
-    else
-    {
-        m_nextImageNo = ino;
-    }
+    const auto planes = nz();
+    m_nextImageNo = planes ? std::min( ino, planes - 1 ) : 0;
 }
 
 void fitsDirectory::incImageNo()
 {
-    if( m_imageNo >= nz() - 1 )
-    {
-        m_nextImageNo = 0;
-    }
-    else
-    {
-        m_nextImageNo = m_imageNo + 1;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_imageNo, nz(), 1 );
 }
 
 void fitsDirectory::decImageNo()
 {
-    if( m_imageNo == 0 )
-    {
-        m_nextImageNo = nz() - 1;
-    }
-    else
-    {
-        m_nextImageNo = m_imageNo - 1;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_imageNo, nz(), -1 );
 }
 
 void fitsDirectory::deltaImageNo( int32_t dino )
 {
-    if( abs( dino ) > nz() )
-    {
-        dino %= nz();
-    }
-
-    uint32_t absdino = abs( dino );
-
-    if( dino < 0 && absdino > m_imageNo )
-    {
-        m_nextImageNo = nz() + ( m_imageNo + dino );
-    }
-    else if( dino > 0 && absdino > ( nz() - 1 - m_imageNo ) )
-    {
-        m_nextImageNo = dino - ( nz() - m_imageNo );
-    }
-    else
-    {
-        m_nextImageNo += dino;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_nextImageNo, nz(), dino );
 }
 
 double fitsDirectory::imageTime()
@@ -308,6 +271,12 @@ void fitsDirectory::imConnect()
     m_imageUpdated = false;
 
     std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( m_dirPath, error );
+    if( error )
+    {
+        return;
+    }
+
     const auto directory = std::filesystem::absolute( m_dirPath, error );
     mx::error_t errc = mx::ioutils::getFileNames( m_fileList, error ? m_dirPath : directory.string(), "", "", ".fits" );
 
@@ -322,12 +291,12 @@ void fitsDirectory::imConnect()
         return;
     }
 
-    m_imageNo = 1;
+    m_imageNo = 0;
     m_nextImageNo = 0;
 
     m_imageFound = 1;
 
-    m_lastWriteTime = std::filesystem::last_write_time( m_dirPath );
+    m_lastWriteTime = writeTime;
 
     emit connected();
 }
@@ -337,34 +306,30 @@ int fitsDirectory::update()
     if( !m_imageFound )
         return RTIMVIMAGE_NOUPDATE;
 
-    // Check file time to see if it changed.
-    if( m_lastWriteTime != std::filesystem::last_write_time( m_dirPath ) )
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( m_dirPath, error );
+    if( error || m_lastWriteTime != writeTime )
     {
         // Handle change in directory, but this could be a lot smarter than just starting over
         detach();
         return RTIMVIMAGE_NOUPDATE;
     }
 
-    // No change in directory, just keep playing.
-
-    if( m_fileList.size() == 1 )
+    if( !m_imageUpdated || m_nextImageNo != m_imageNo )
     {
-        return RTIMVIMAGE_NOUPDATE;
-    }
-    if( m_nextImageNo != m_imageNo )
-    {
-        m_imageNo = m_nextImageNo;
-        if( readImage( m_imageNo ) < 0 )
+        if( readImage( m_nextImageNo ) < 0 )
         {
             // this likely means we need to re-read the directory list
             detach();
             return RTIMVIMAGE_NOUPDATE;
         }
 
+        m_imageNo = m_nextImageNo;
+        m_imageUpdated = true;
         return RTIMVIMAGE_IMUPDATE;
     }
 
-    return RTIMVIMAGE_IMUPDATE;
+    return m_fileList.size() > 1 ? RTIMVIMAGE_IMUPDATE : RTIMVIMAGE_NOUPDATE;
 }
 
 void fitsDirectory::detach()

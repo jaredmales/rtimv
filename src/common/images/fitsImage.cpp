@@ -6,6 +6,7 @@
 #include "fitsImageDimensions.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <limits>
 #include <new>
@@ -51,21 +52,44 @@ rtimv::fitsImageDimensions rtimv::readFitsImageDimensions( fitsfile *file, int a
     return result;
 }
 
+uint32_t rtimv::fitsPlaneAfterStep( uint32_t plane, uint32_t planeCount, int32_t step )
+{
+    if( planeCount == 0 )
+    {
+        return 0;
+    }
+
+    const auto wrapped = ( static_cast<int64_t>( plane ) + step ) % planeCount;
+    return static_cast<uint32_t>( wrapped < 0 ? wrapped + planeCount : wrapped );
+}
+
 fitsImage::fitsImage( std::mutex *mut ) : rtimvImage( mut )
 {
     connect( &m_timer, SIGNAL( timeout() ), this, SLOT( imageTimerout() ) );
 }
 
+bool fitsImage::isFitsPath( std::string_view path )
+{
+    const auto hasSuffix = [path]( std::string_view suffix )
+    {
+        return path.size() > suffix.size() &&
+               std::equal( suffix.rbegin(),
+                           suffix.rend(),
+                           path.rbegin(),
+                           []( char expected, unsigned char actual ) { return std::tolower( actual ) == expected; } );
+    };
+    return hasSuffix( ".fit" ) || hasSuffix( ".fits" );
+}
+
 int fitsImage::imageKey( const std::string &sn )
 {
-    m_imagePath = sn;
-
-    if( m_imagePath.find( ".fits" ) == std::string::npos )
+    if( !isFitsPath( sn ) )
     {
-        std::cerr << m_imagePath << " does not end in '.fits'.\n";
+        std::cerr << sn << " does not end in '.fit' or '.fits'.\n";
         return -1;
     }
 
+    m_imagePath = sn;
     imageTimerout();
 
     return 0;
@@ -118,61 +142,22 @@ uint32_t fitsImage::imageNo()
 
 void fitsImage::imageNo( uint32_t ino )
 {
-    if( ino > nz() - 1 )
-    {
-        m_nextImageNo = nz() - 1;
-    }
-    else
-    {
-        m_nextImageNo = ino;
-    }
+    m_nextImageNo = m_nz ? std::min( ino, m_nz - 1 ) : 0;
 }
 
 void fitsImage::incImageNo()
 {
-    if( m_imageNo >= m_nz - 1 )
-    {
-        m_nextImageNo = 0;
-    }
-    else
-    {
-        m_nextImageNo = m_imageNo + 1;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_imageNo, m_nz, 1 );
 }
 
 void fitsImage::decImageNo()
 {
-    if( m_imageNo == 0 )
-    {
-        m_nextImageNo = m_nz - 1;
-    }
-    else
-    {
-        m_nextImageNo = m_imageNo - 1;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_imageNo, m_nz, -1 );
 }
 
 void fitsImage::deltaImageNo( int32_t dino )
 {
-    if( abs( dino ) > nz() )
-    {
-        dino %= nz();
-    }
-
-    uint32_t absdino = abs( dino );
-
-    if( dino < 0 && absdino > m_imageNo )
-    {
-        m_nextImageNo = nz() + ( m_imageNo + dino );
-    }
-    else if( dino > 0 && absdino > ( nz() - 1 - m_imageNo ) )
-    {
-        m_nextImageNo = dino - ( nz() - m_imageNo );
-    }
-    else
-    {
-        m_nextImageNo += dino;
-    }
+    m_nextImageNo = rtimv::fitsPlaneAfterStep( m_nextImageNo, m_nz, dino );
 }
 
 double fitsImage::imageTime()
@@ -363,14 +348,16 @@ void fitsImage::imConnect()
     m_imageFound = 0;
     m_imageUpdated = false;
 
-    if( readImage() < 0 )
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( m_imagePath, error );
+    if( error || readImage() < 0 )
     {
         return;
     }
 
     m_imageFound = 1;
 
-    m_lastWriteTime = std::filesystem::last_write_time( m_imagePath );
+    m_lastWriteTime = writeTime;
 
     emit connected();
 }
@@ -388,15 +375,23 @@ int fitsImage::update()
         return RTIMVIMAGE_IMUPDATE;
     }
 
-    if( m_lastWriteTime != std::filesystem::last_write_time( m_imagePath ) )
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( m_imagePath, error );
+    if( error )
+    {
+        detach();
+        return RTIMVIMAGE_NOUPDATE;
+    }
+
+    if( m_lastWriteTime != writeTime )
     {
         if( readImage() < 0 )
         {
             detach();
             return RTIMVIMAGE_NOUPDATE;
-        };
+        }
 
-        m_lastWriteTime = std::filesystem::last_write_time( m_imagePath );
+        m_lastWriteTime = writeTime;
         return RTIMVIMAGE_IMUPDATE;
     }
 

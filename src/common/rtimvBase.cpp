@@ -699,43 +699,14 @@ void rtimvBase::processKeys( const std::vector<std::string> &shkeys )
 
             if( shkeys[i] != "" )
             {
-                // safely accept several different common fits extensions
-                bool isFits = false;
-                if( shkeys[i].size() > 4 )
-                {
-                    if( shkeys[i].rfind( ".fit" ) == shkeys[i].size() - 4 ||
-                        shkeys[i].rfind( ".FIT" ) == shkeys[i].size() - 4 )
-                    {
-                        isFits = true;
-                    }
-                }
-                if( shkeys[i].size() > 5 && !isFits )
-                {
-                    if( shkeys[i].rfind( ".fits" ) == shkeys[i].size() - 5 ||
-                        shkeys[i].rfind( ".FITS" ) == shkeys[i].size() - 5 )
-                    {
-                        isFits = true;
-                    }
-                }
-
-                bool isDirectory = false;
-
-                if( !isFits )
-                {
-                    if( shkeys[i][shkeys[i].size() - 1] == '/' )
-                    {
-                        isDirectory = true;
-                    }
-                }
-
-                if( isFits )
+                if( fitsImage::isFitsPath( shkeys[i] ) )
                 {
                     std::error_code error;
                     sources[i].m_fitsPath = std::filesystem::absolute( shkeys[i], error ).string();
                     fitsImage *fi = new fitsImage( &m_rawMutex );
                     m_images[i] = (rtimvImage *)fi;
                 }
-                else if( isDirectory )
+                else if( shkeys[i].back() == '/' )
                 {
                     fitsDirectory *fd = new fitsDirectory( &m_rawMutex );
                     m_images[i] = (rtimvImage *)fd;

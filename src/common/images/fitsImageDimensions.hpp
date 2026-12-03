@@ -1,5 +1,5 @@
 /** \file fitsImageDimensions.hpp
- * \brief Validate the dimensions of a FITS image before allocating pixel storage.
+ * \brief FITS dimension validation and cube index arithmetic.
  */
 
 #ifndef rtimv_fitsImageDimensions_hpp
@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace rtimv
 {
@@ -26,6 +27,12 @@ fitsImageDimensions readFitsImageDimensions( fitsfile *file,  /**< [in] Open ima
                                              int axisCount,   /**< [in] Number of axes in the HDU. */
                                              bool firstPlane, /**< [in] Read only the first plane of a cube. */
                                              int &status      /**< [in,out] CFITSIO status. */
+);
+
+/// Wrap a signed plane step within a nonempty cube.
+uint32_t fitsPlaneAfterStep( uint32_t plane,      /**< [in] Starting plane index. */
+                             uint32_t planeCount, /**< [in] Number of planes, or zero if not loaded. */
+                             int32_t step         /**< [in] Signed plane offset. */
 );
 
 } // namespace rtimv

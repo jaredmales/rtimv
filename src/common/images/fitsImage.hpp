@@ -8,6 +8,7 @@
 #include <fitsio.h>
 #include <filesystem>
 #include <memory>
+#include <string_view>
 
 #include "../rtimvImage.hpp"
 
@@ -67,12 +68,15 @@ struct fitsImage : public rtimvImage
     /// Only c'tor
     fitsImage( std::mutex *mut /**< [in] Mutex protecting image access. */ );
 
-    /// Set the image key to a path to a fits file.
+    /// Recognize the supported FITS filename extensions without opening the path.
+    static bool isFitsPath( std::string_view path /**< [in] Path whose suffix is checked. */ );
+
+    /// Set the image key to a path to a FITS file.
     /**
      * \returns 0 on success
      * \returns -1 on error
      */
-    int imageKey( const std::string &sn /**< [in] the new shared memory image name*/ );
+    int imageKey( const std::string &sn /**< [in] FITS image path. */ );
 
     /// Get the curent image key, the full path the file.
     std::string imageKey();
