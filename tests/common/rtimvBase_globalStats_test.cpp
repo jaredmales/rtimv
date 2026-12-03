@@ -283,6 +283,9 @@ void checkPair( const rtimv::globalStatsState &stats /**< [in] measured result *
 void testGlobalSelection()
 {
     TestBase base;
+    require( base.colorBox_i0() == 0 && base.colorBox_i1() == 0 && base.colorBox_j0() == 0 && base.colorBox_j1() == 0 &&
+                 base.colorBox_min() == 0 && base.colorBox_max() == 0,
+             "initial image state had unset color-box values" );
     require( !base.globalStatsRequested() && base.globalStatsUseMaskRequested(), "incorrect default modes" );
     base.mtxUL_globalStats( true, false );
     auto stats = base.globalStats();

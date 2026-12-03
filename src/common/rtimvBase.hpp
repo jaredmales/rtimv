@@ -800,17 +800,17 @@ class rtimvBase : public mx::app::application
   private:
     // ImageStreamIO images are sized in uint32_t, so these are big enough for signed comparisons without wraparound
 
-    /// The color box upper left corner x coordinate
-    int64_t m_colorBox_i0;
+    /// Lower column bound of the color box.
+    int64_t m_colorBox_i0{ 0 };
 
-    /// The color box upper left corner y coordinate
-    int64_t m_colorBox_i1;
+    /// Upper column bound of the color box.
+    int64_t m_colorBox_i1{ 0 };
 
-    /// The color box lower right corner x coordinate
-    int64_t m_colorBox_j0;
+    /// Lower row bound of the color box.
+    int64_t m_colorBox_j0{ 0 };
 
-    /// The color box lower right corner y coordinate
-    int64_t m_colorBox_j1;
+    /// Upper row bound of the color box.
+    int64_t m_colorBox_j1{ 0 };
 
     /// Adjusts the color box coordinates to ensure they are valid
     void normalizeColorBox();
@@ -819,11 +819,11 @@ class rtimvBase : public mx::app::application
     void mtxL_updateColorBoxScale();
 
   protected:
-    /// The maximum calibrated value from the last color-box rescale.
-    float m_colorBox_max;
+    /// Maximum calibrated value from the last color-box measurement, or zero before the first measurement.
+    float m_colorBox_max{ 0 };
 
-    /// The minimum calibrated value from the last color-box rescale.
-    float m_colorBox_min;
+    /// Minimum calibrated value from the last color-box measurement, or zero before the first measurement.
+    float m_colorBox_min{ 0 };
 
     ///@}
 
