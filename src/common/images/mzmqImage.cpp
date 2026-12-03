@@ -4,9 +4,18 @@
 
 #include "mzmqImage.hpp"
 
+#include <cstring>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <new>
+#include <optional>
+#include <utility>
 #include <mx/sys/timeUtils.hpp>
 #include <xrif/xrif.h>
+
+namespace
+{
 
 // The milkzmq messager format:
 /*
@@ -30,10 +39,69 @@ constexpr size_t xrifReorderOffset = xrifDifferenceOffset + sizeof( int16_t ); /
 constexpr size_t xrifCompressOffset = xrifReorderOffset + sizeof( int16_t ); ///< The XRIF encoding compression method.
 constexpr size_t xrifSizeOffset = xrifCompressOffset + sizeof( int16_t );    ///< The size of the compressed data.
 
-constexpr size_t endOfHeader = xrifSizeOffset + sizeof( uint16_t ); ///< The current end of the header.
+constexpr size_t endOfHeader = xrifSizeOffset + sizeof( uint32_t ); ///< The current end of the header.
 constexpr size_t imageOffset = headerSize;
 
 static_assert( endOfHeader <= imageOffset, "Header fields sum to larger than reserved headerSize" );
+
+/// Read an unaligned value from the milkzmq header in its native byte order.
+template <typename T>
+T readHeaderValue( const char *header, /**< [in] Header with at least endOfHeader bytes. */
+                   size_t offset       /**< [in] Offset of a complete field of type T. */
+)
+{
+    T value;
+    std::memcpy( &value, header + offset, sizeof( T ) );
+    return value;
+}
+
+/// XRIF settings that determine how a frame is decoded.
+struct frameFormat
+{
+    uint32_t m_width;      ///< Pixel width.
+    uint32_t m_height;     ///< Pixel height.
+    uint8_t m_type;        ///< Pixel type code.
+    int16_t m_difference;  ///< XRIF differencing method.
+    int16_t m_reorder;     ///< XRIF reordering method.
+    int16_t m_compression; ///< XRIF compression method.
+
+    /// Compare all decoder settings when deciding whether to reuse a decoder.
+    bool operator==( const frameFormat &other /**< [in] Other decoder settings. */ ) const = default;
+};
+
+using pixelAccessor = float ( * )( void *, size_t );
+
+/// Select the pixel accessor for a supported scalar XRIF type.
+pixelAccessor accessorForType( uint8_t type /**< [in] Frame pixel type code. */ )
+{
+    switch( type )
+    {
+    case XRIF_TYPECODE_UINT8:
+        return getPixPointer<IMAGESTRUCT_UINT8>();
+    case XRIF_TYPECODE_INT8:
+        return getPixPointer<IMAGESTRUCT_INT8>();
+    case XRIF_TYPECODE_UINT16:
+        return getPixPointer<IMAGESTRUCT_UINT16>();
+    case XRIF_TYPECODE_INT16:
+        return getPixPointer<IMAGESTRUCT_INT16>();
+    case XRIF_TYPECODE_UINT32:
+        return getPixPointer<IMAGESTRUCT_UINT32>();
+    case XRIF_TYPECODE_INT32:
+        return getPixPointer<IMAGESTRUCT_INT32>();
+    case XRIF_TYPECODE_UINT64:
+        return getPixPointer<IMAGESTRUCT_UINT64>();
+    case XRIF_TYPECODE_INT64:
+        return getPixPointer<IMAGESTRUCT_INT64>();
+    case XRIF_TYPECODE_FLOAT:
+        return getPixPointer<IMAGESTRUCT_FLOAT>();
+    case XRIF_TYPECODE_DOUBLE:
+        return getPixPointer<IMAGESTRUCT_DOUBLE>();
+    default:
+        return nullptr;
+    }
+}
+
+} // namespace
 
 mzmqImage::mzmqImage( std::mutex *mut ) : rtimvImage( mut )
 {
@@ -200,29 +268,15 @@ void mzmqImage::imageThreadExec()
 
     std::cerr << "Beginning receive at " + srvstr + " for " + m_imageName << "\n";
 
-    xrif_typecode_t new_atype, atype = 0;
-    size_t new_typesize, typesize;
-    xrif_dimension_t new_nx, nx = 0;
-    xrif_dimension_t new_ny, ny = 0;
-
-    /* Initialize xrif
-     */
-    xrif_error_t xe;
-    xrif_t xrif;
-    xe = xrif_new( &xrif );
-
-    if( xe != XRIF_NOERROR )
-    {
-        std::cerr << "Failure allocating xrif handle for " + m_imageName << "\n";
-        exit( 0 );
-    }
+    std::unique_ptr<xrif_handle, decltype( &xrif_delete )> decoder( nullptr, xrif_delete );
+    std::optional<frameFormat> decoderFormat;
 
     // Outer loop, which will periodically refresh the subscription if needed.
     while( !m_timeToDie )
     {
         zmq::socket_t subscriber( *m_ZMQ_context, ZMQ_CLIENT );
 
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
         subscriber.set( zmq::sockopt::rcvtimeo, 1000 );
         subscriber.set( zmq::sockopt::linger, 0 );
 #else
@@ -234,7 +288,7 @@ void mzmqImage::imageThreadExec()
 
         zmq::message_t request( m_imageName.data(), m_imageName.size() );
 
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
         subscriber.send( request, zmq::send_flags::none );
 #else
         subscriber.send( request );
@@ -253,9 +307,9 @@ void mzmqImage::imageThreadExec()
         {
             zmq::message_t msg;
 
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 7, 0 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 7, 0 ) )
             zmq::recv_result_t recvd;
-#elif( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#elif ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
             zmq::detail::recv_result_t recvd;
 #else
             size_t recvd;
@@ -263,7 +317,7 @@ void mzmqImage::imageThreadExec()
 
             try
             {
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
                 recvd = subscriber.recv( msg );
 #else
                 recvd = subscriber.recv( &msg );
@@ -277,7 +331,7 @@ void mzmqImage::imageThreadExec()
                 throw;
             }
 
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
             if( !recvd )
             {
                 if( zmq_errno() == EAGAIN ) // If we timed out, just re-send the request
@@ -311,13 +365,6 @@ void mzmqImage::imageThreadExec()
             }
 #endif
 
-            if( first )
-            {
-                std::cerr << "Connected to " + imageKey() << "\n";
-                connected = true;
-                first = false;
-            }
-
             if( msg.size() <= headerSize ) // If we don't get enough data, we reconnect to the server.
             {
                 mx::sys::sleep( 1 ); // Give server time to finish its shutdown.
@@ -325,94 +372,103 @@ void mzmqImage::imageThreadExec()
                 continue;
             }
 
-            char *raw_image = (char *)msg.data();
+            const auto *header = static_cast<const char *>( msg.data() );
+            const frameFormat format{ readHeaderValue<uint32_t>( header, size0Offset ),
+                                      readHeaderValue<uint32_t>( header, size1Offset ),
+                                      readHeaderValue<uint8_t>( header, typeOffset ),
+                                      readHeaderValue<int16_t>( header, xrifDifferenceOffset ),
+                                      readHeaderValue<int16_t>( header, xrifReorderOffset ),
+                                      readHeaderValue<int16_t>( header, xrifCompressOffset ) };
+            const size_t compressedBytes = readHeaderValue<uint32_t>( header, xrifSizeOffset );
+            const pixelAccessor accessor = accessorForType( format.m_type );
+            const size_t elementBytes = accessor ? xrif_typesize( format.m_type ) : 0;
+            const auto seconds = readHeaderValue<uint64_t>( header, tv_secOffset );
+            const auto nanoseconds = readHeaderValue<uint64_t>( header, tv_nsecOffset );
 
-            new_atype = *( (uint8_t *)( raw_image + typeOffset ) );
-            new_typesize = xrif_typesize( new_atype );
-            new_nx = *( (uint32_t *)( raw_image + size0Offset ) );
-            new_ny = *( (uint32_t *)( raw_image + size1Offset ) );
-
-            if( nx != new_nx || ny != new_ny || atype != new_atype || !m_imageAttached )
+            // XRIF's LZ4 path uses signed int for byte counts.
+            if( !elementBytes || !format.m_width || !format.m_height || !compressedBytes ||
+                compressedBytes > msg.size() - imageOffset ||
+                compressedBytes > static_cast<size_t>( std::numeric_limits<int>::max() ) ||
+                format.m_width > LZ4_MAX_INPUT_SIZE / elementBytes / format.m_height ||
+                !std::in_range<decltype( m_writeTime.tv_sec )>( seconds ) || nanoseconds >= 1000000000 )
             {
-                std::lock_guard<std::mutex> guard( *m_accessMutex );
-
-                if( m_data ) // This can't be a call to detach due to mutex
-                {
-                    m_imageAttached = false;
-                    delete m_data;
-                    m_data = nullptr;
-                }
-
-                m_nx = new_nx;
-                m_ny = new_ny;
-                m_data = new char[new_nx * new_ny * new_typesize];
-
-                switch( new_atype )
-                {
-                case XRIF_TYPECODE_UINT8:
-                    this->pixget = getPixPointer<IMAGESTRUCT_UINT8>();
-                    break;
-                case XRIF_TYPECODE_INT8:
-                    this->pixget = getPixPointer<IMAGESTRUCT_INT8>();
-                    break;
-                case XRIF_TYPECODE_UINT16:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_UINT16>();
-                    break;
-                case XRIF_TYPECODE_INT16:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_INT16>();
-                    break;
-                case XRIF_TYPECODE_UINT32:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_UINT32>();
-                    break;
-                case XRIF_TYPECODE_INT32:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_INT32>();
-                    break;
-                case XRIF_TYPECODE_UINT64:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_UINT64>();
-                    break;
-                case XRIF_TYPECODE_INT64:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_INT64>();
-                    break;
-                case XRIF_TYPECODE_FLOAT:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_FLOAT>();
-                    break;
-                case XRIF_TYPECODE_DOUBLE:
-                    this->pixget = getPixPointer<XRIF_TYPECODE_DOUBLE>();
-                    break;
-                default:
-                    std::cerr << "Unknown or unsupported data type\n";
-                    exit( 0 );
-                }
-
-                xe = xrif_set_size( xrif, new_nx, new_ny, 1, 1, new_atype );
-                xrif_set_difference_method( xrif, *( (int16_t *)( raw_image + xrifDifferenceOffset ) ) );
-                xrif_set_reorder_method( xrif, *( (int16_t *)( raw_image + xrifReorderOffset ) ) );
-                xrif_set_compress_method( xrif, *( (int16_t *)( raw_image + xrifCompressOffset ) ) );
-
-                xe = xrif_allocate( xrif );
+                continue;
             }
 
-            atype = new_atype;
-            typesize = new_typesize;
-            nx = new_nx;
-            ny = new_ny;
+            const size_t frameBytes = static_cast<size_t>( format.m_width ) * format.m_height * elementBytes;
 
-            xrif->compressed_size = *( (uint32_t *)( raw_image + xrifSizeOffset ) );
+            if( !decoderFormat || *decoderFormat != format )
+            {
+                xrif_t handle = nullptr;
+                const auto created = xrif_new( &handle );
+                std::unique_ptr<xrif_handle, decltype( &xrif_delete )> candidate( handle, xrif_delete );
+                if( created != XRIF_NOERROR ||
+                    xrif_set_size( handle, format.m_width, format.m_height, 1, 1, format.m_type ) != XRIF_NOERROR ||
+                    xrif_set_difference_method( handle, format.m_difference ) != XRIF_NOERROR ||
+                    xrif_set_reorder_method( handle, format.m_reorder ) != XRIF_NOERROR ||
+                    xrif_set_compress_method( handle, format.m_compression ) != XRIF_NOERROR )
+                {
+                    continue;
+                }
 
-            memcpy( xrif->raw_buffer, raw_image + imageOffset, xrif->compressed_size );
-            xe = xrif_decode( xrif );
+                const auto reorderedBytes = xrif_min_reordered_size( handle );
+                if( !reorderedBytes || reorderedBytes > LZ4_MAX_INPUT_SIZE ||
+                    ( handle->compress_method == XRIF_COMPRESS_NONE && compressedBytes != reorderedBytes ) ||
+                    xrif_allocate( handle ) != XRIF_NOERROR )
+                {
+                    continue;
+                }
+
+                decoder = std::move( candidate );
+                decoderFormat = format;
+            }
+
+            if( !decoder->raw_buffer || compressedBytes > decoder->raw_buffer_size ||
+                frameBytes > decoder->raw_buffer_size ||
+                ( decoder->compress_method == XRIF_COMPRESS_NONE &&
+                  compressedBytes != xrif_min_reordered_size( decoder.get() ) ) )
+            {
+                continue;
+            }
+
+            std::memcpy( decoder->raw_buffer, header + imageOffset, compressedBytes );
+            decoder->compressed_size = compressedBytes;
+            if( xrif_decode( decoder.get() ) != XRIF_NOERROR )
+            {
+                continue;
+            }
 
             { // mutex scope
                 std::lock_guard<std::mutex> guard( *m_accessMutex );
-                if( !m_data || m_timeToDie )
+                if( m_timeToDie )
                     continue;
 
-                memcpy( m_data, xrif->raw_buffer, nx * ny * typesize );
-                m_cnt0 = *( (uint64_t *)( raw_image + cnt0Offset ) );
-                m_writeTime.tv_sec = *( (uint64_t *)( raw_image + tv_secOffset ) );
-                m_writeTime.tv_nsec = *( (uint64_t *)( raw_image + tv_nsecOffset ) );
-                m_imageTime = m_writeTime.tv_sec + ( (double)m_writeTime.tv_nsec ) / 1e9;
+                if( !m_data || m_nx != format.m_width || m_ny != format.m_height || m_typeSize != elementBytes )
+                {
+                    auto *data = new( std::nothrow ) char[frameBytes];
+                    if( !data )
+                        continue;
+                    delete[] m_data;
+                    m_data = data;
+                }
+
+                std::memcpy( m_data, decoder->raw_buffer, frameBytes );
+                m_nx = format.m_width;
+                m_ny = format.m_height;
+                m_typeSize = elementBytes;
+                pixget = accessor;
+                m_cnt0 = readHeaderValue<uint64_t>( header, cnt0Offset );
+                m_writeTime.tv_sec = static_cast<decltype( m_writeTime.tv_sec )>( seconds );
+                m_writeTime.tv_nsec = static_cast<decltype( m_writeTime.tv_nsec )>( nanoseconds );
+                m_imageTime = m_writeTime.tv_sec + static_cast<double>( m_writeTime.tv_nsec ) / 1e9;
                 m_imageAttached = true;
+            }
+
+            if( first )
+            {
+                std::cerr << "Connected to " + imageKey() << "\n";
+                connected = true;
+                first = false;
             }
 
 #ifdef MZMQ_FPS_MONITORING
@@ -433,12 +489,12 @@ void mzmqImage::imageThreadExec()
 
             // Here is where we can add client-specefic rate control!
 
-            if( !m_imageAttached || m_timeToDie )
-                continue; // Check that detach wasn't called.
+            if( m_timeToDie )
+                continue;
 
             request.rebuild( m_imageName.data(), m_imageName.size() );
 
-#if( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
+#if ( CPPZMQ_VERSION >= ZMQ_MAKE_VERSION( 4, 3, 1 ) )
             subscriber.send( request, zmq::send_flags::dontwait );
 #else
             subscriber.send( request, ZMQ_DONTWAIT );
@@ -450,9 +506,8 @@ void mzmqImage::imageThreadExec()
 
         detach();
 
-        atype = 0;
-        nx = 0;
-        ny = 0;
+        decoder.reset();
+        decoderFormat.reset();
 
         first = true;
         connected = false;
@@ -467,8 +522,6 @@ void mzmqImage::imageThreadExec()
     } // outer loop (checking stale connections)
 
     detach();
-
-    xrif_delete( xrif );
 
 } // mzmqImage::imageThreadExec()
 

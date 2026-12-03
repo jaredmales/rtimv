@@ -39,7 +39,7 @@ struct mzmqImage : public rtimvImage
 
     uint32_t m_ny{ 0 }; ///< Size of the image in pixels in the y direction (vertical on screen)
 
-    size_t m_typeSize; ///< The size, in bytes, of the image data type
+    size_t m_typeSize{ 0 }; ///< Native bytes per pixel of the last accepted frame, or zero before the first frame.
 
     char *m_data{ nullptr }; ///< Pointer to the image data
 
@@ -69,7 +69,7 @@ struct mzmqImage : public rtimvImage
     mzmqImage() = delete;
 
     /// Only c'tor
-    mzmqImage( std::mutex *mut );
+    mzmqImage( std::mutex *mut /**< [in] Mutex protecting access to the published image. */ );
 
     /// Destructor, cleans up the zmq context and allocate memory.
     ~mzmqImage();
@@ -176,7 +176,7 @@ struct mzmqImage : public rtimvImage
      *
      * \returns the value of the pixel
      */
-    float pixel( size_t n );
+    float pixel( size_t n /**< [in] Linear pixel index in the published image. */ );
 
   protected:
     /*** Real time frames per second ***/
@@ -189,7 +189,8 @@ struct mzmqImage : public rtimvImage
 
     float m_fpsEst{ 0 }; ///< The current f.p.s. estimate.
 
-    void update_fps(); ///< Update the f.p.s. estimate from the current timestamp and frame numbers.
+    /// Update the f.p.s. estimate from the current timestamp and frame numbers.
+    void update_fps();
 
   public:
     /// Get the latest estimate of FPS for this image.
@@ -201,6 +202,7 @@ struct mzmqImage : public rtimvImage
     /// Get the native source bytes per pixel.
     size_t bytesPerPixel();
 
+    /// Report source dimensions, age, and milkzmq endpoint.
     virtual std::vector<std::string> info();
 };
 
