@@ -988,6 +988,20 @@ void rtimvClientBase::dispatchConnectionRequest( connectionPhase phase, uint32_t
             m_connected = false;
 
             { // mutex scope
+                std::lock_guard<std::mutex> asyncLock( m_asyncRpcMutex );
+                m_setMinScaleQueued = false;
+                m_setMaxScaleQueued = false;
+                if( m_SetMinScaleContext )
+                {
+                    m_SetMinScaleContext->TryCancel();
+                }
+                if( m_SetMaxScaleContext )
+                {
+                    m_SetMaxScaleContext->TryCancel();
+                }
+            }
+
+            { // mutex scope
                 std::lock_guard<std::mutex> imageLock( m_imageRequestMutex );
                 m_completedImageReplies.clear();
                 m_imagePipelinePrimed = false;
@@ -1174,6 +1188,8 @@ void rtimvClientBase::finishConnection()
         std::lock_guard<std::mutex> imageLock( m_imageRequestMutex );
         m_completedImageReplies.clear();
         m_lastAppliedResponseSerial = 0;
+        m_lastAppliedStateRevision = 0;
+        m_lastAppliedLegacySerial = 0;
         m_imagePipelinePrimed = false;
     }
 
@@ -1483,272 +1499,212 @@ void rtimvClientBase::requestStatsBoxValues()
 
 void rtimvClientBase::ImageReceived()
 {
-    remote_rtimv::Image grpcImage;
-    bool haveImageReply{ false };
+    remote_rtimv::Image frameReply;
+    remote_rtimv::Image metadataReply;
+    remote_rtimv::Image *frame = nullptr;
+    remote_rtimv::Image *metadata = nullptr;
+    uint64_t generation;
 
     { // mutex scope
+        sharedLockT connLock( m_connectedMutex );
         std::lock_guard<std::mutex> lock( m_imageRequestMutex );
-        if( m_shuttingDown )
+        if( m_shuttingDown || !m_connected || m_completedImageReplies.empty() )
         {
             return;
         }
 
-        if( m_completedImageReplies.empty() )
+        generation = m_connections;
+        for( auto &reply : m_completedImageReplies )
         {
-            return;
-        }
-
-        auto newestReplyIt = m_completedImageReplies.begin();
-        for( auto replyIt = m_completedImageReplies.begin(); replyIt != m_completedImageReplies.end(); ++replyIt )
-        {
-            if( replyIt->response_serial() >= newestReplyIt->response_serial() )
+            const bool validFrame = reply.status() == remote_rtimv::IMAGE_STATUS_VALID;
+            if( validFrame && !reply.image().empty() && reply.response_serial() > m_lastAppliedResponseSerial )
             {
-                newestReplyIt = replyIt;
+                frame = &reply;
+                m_lastAppliedResponseSerial = reply.response_serial();
+            }
+            if( reply.state_revision() > m_lastAppliedStateRevision )
+            {
+                metadata = &reply;
+                m_lastAppliedStateRevision = reply.state_revision();
+            }
+            else if( m_lastAppliedStateRevision == 0 && validFrame &&
+                     reply.response_serial() > m_lastAppliedLegacySerial )
+            {
+                // Legacy servers order metadata in valid replies by frame serial.
+                metadata = &reply;
+                m_lastAppliedLegacySerial = reply.response_serial();
             }
         }
 
-        if( newestReplyIt->response_serial() > m_lastAppliedResponseSerial )
+        if( frame )
         {
-            grpcImage = std::move( *newestReplyIt );
-            m_lastAppliedResponseSerial = grpcImage.response_serial();
-            haveImageReply = true;
+            if( metadata == frame )
+            {
+                metadata = &frameReply;
+            }
+            frameReply.Swap( frame );
+            frame = &frameReply;
         }
-
+        if( metadata && metadata != frame )
+        {
+            metadataReply.Swap( metadata );
+            metadata = &metadataReply;
+        }
         m_completedImageReplies.clear();
     }
 
-    if( !haveImageReply )
+    std::shared_mutex displayMutex; // The GUI hooks require locks even though this runs on the UI thread.
+    bool resized = false;
+    bool displayedFrame = false;
+    if( frame )
     {
-        m_foundation->emit_ImageNeeded();
-        return;
-    }
-
-    uint32_t nx = grpcImage.nx();
-    uint32_t ny = grpcImage.ny();
-    uint32_t nz = grpcImage.nz();
-    uint32_t imageNo = grpcImage.no();
-    float fpsEst = grpcImage.fps();
-    double imageTime = grpcImage.atime();
-    uint32_t saturated = grpcImage.saturated();
-    uint32_t sourceBytesPerPixel = grpcImage.source_bytes_per_pixel();
-    float minsc = grpcImage.min_scale_data();
-    float maxsc = grpcImage.max_scale_data();
-    float minim = grpcImage.min_image_data();
-    float maxim = grpcImage.max_image_data();
-    int imageTimeout = grpcImage.image_timeout();
-    int quality = grpcImage.quality();
-
-    remote_rtimv::Colorbar colorbar = grpcImage.colorbar();
-    remote_rtimv::Colormode colormode = grpcImage.colormode();
-    remote_rtimv::Colorstretch stretch = grpcImage.colorstretch();
-
-    bool autoScale = grpcImage.autoscale();
-    bool subtractDark = grpcImage.subtract_dark();
-    bool applyMask = grpcImage.apply_mask();
-    bool applySatMask = grpcImage.apply_sat_mask();
-    remote_rtimv::HPFilter hpFilter = grpcImage.hp_filter();
-    float hpfFW = grpcImage.hpf_fw();
-    bool applyHPFilter = grpcImage.apply_hp_filter();
-    remote_rtimv::LPFilter lpFilter = grpcImage.lp_filter();
-    float lpfFW = grpcImage.lpf_fw();
-    bool applyLPFilter = grpcImage.apply_lp_filter();
-    bool applyMTF = grpcImage.apply_mtf();
-    bool statsBox = grpcImage.stats_box();
-    uint32_t statsBox_i0 = grpcImage.stats_box_i0();
-    uint32_t statsBox_i1 = grpcImage.stats_box_i1();
-    uint32_t statsBox_j0 = grpcImage.stats_box_j0();
-    uint32_t statsBox_j1 = grpcImage.stats_box_j1();
-    float statsBox_min = grpcImage.stats_box_min();
-    float statsBox_max = grpcImage.stats_box_max();
-    float statsBox_mean = grpcImage.stats_box_mean();
-    float statsBox_median = grpcImage.stats_box_median();
-    bool colorBox = grpcImage.color_box();
-    uint32_t colorBox_i0 = grpcImage.color_box_i0();
-    uint32_t colorBox_i1 = grpcImage.color_box_i1();
-    uint32_t colorBox_j0 = grpcImage.color_box_j0();
-    uint32_t colorBox_j1 = grpcImage.color_box_j1();
-    float colorBox_min = grpcImage.color_box_min();
-    float colorBox_max = grpcImage.color_box_max();
-    int cubeDir = grpcImage.cube_dir();
-    bool hasImagePayload{ false };
-    size_t compressedBytes{ 0 };
-
-    // Always have at least one pixel.
-    if( nx == 0 )
-    {
-        nx = 1;
-    }
-
-    if( ny == 0 )
-    {
-        ny = 1;
-    }
-
-    if( nz == 0 )
-    {
-        nz = 1;
-    }
-
-    if( !m_qim )
-    {
-        m_qim = new QImage;
-    }
-
-    if( grpcImage.image().size() > 0 )
-    {
-        compressedBytes = static_cast<size_t>( grpcImage.image().size() );
-        hasImagePayload = m_qim->loadFromData(
-            reinterpret_cast<const uchar *>( grpcImage.image().data() ), grpcImage.image().size(), "jpeg" );
-        m_displayMask.clear();
-        m_adaptiveMaskColor = QColor{};
-        if( hasImagePayload && m_qim->width() == nx && m_qim->height() == ny )
+        const auto width = frame->nx();
+        const auto height = frame->ny();
+        QImage decoded;
+        if( decoded.loadFromData(
+                reinterpret_cast<const uchar *>( frame->image().data() ), frame->image().size(), "jpeg" ) &&
+            decoded.width() == width && decoded.height() == height )
         {
+            if( !m_qim )
+            {
+                m_qim = new QImage;
+            }
+            *m_qim = std::move( decoded );
+            m_displayMask.clear();
+            m_adaptiveMaskColor = QColor{};
+
             using bitIndexT = decltype( m_displayMask.size() );
-            const uint64_t pixelCount = static_cast<uint64_t>( nx ) * ny;
-            const auto &mask = grpcImage.display_mask();
+            const uint64_t pixelCount = static_cast<uint64_t>( width ) * height;
+            const auto &mask = frame->display_mask();
             if( !mask.empty() && pixelCount <= static_cast<uint64_t>( std::numeric_limits<bitIndexT>::max() ) &&
                 mask.size() == ( pixelCount + 7 ) / 8 )
             {
                 m_displayMask = QBitArray::fromBits( mask.data(), static_cast<bitIndexT>( pixelCount ) );
-                if( m_maskColorMode != rtimv::maskColorMode::fixed && grpcImage.adaptive_mask_color() != 0 )
+                if( m_maskColorMode != rtimv::maskColorMode::fixed && frame->adaptive_mask_color() != 0 )
                 {
-                    m_adaptiveMaskColor = QColor::fromRgb( grpcImage.adaptive_mask_color() );
+                    m_adaptiveMaskColor = QColor::fromRgb( frame->adaptive_mask_color() );
                 }
             }
+
+            if( width != m_nx || height != m_ny )
+            { // mutex scope
+                uniqueLockT lock( displayMutex );
+                m_nx = width;
+                m_ny = height;
+                mtxL_postSetImsize( lock );
+                resized = true;
+            }
+
+            updateRollingTransportStats( width, height, frame->image().size(), frame->source_bytes_per_pixel(), true );
+            displayedFrame = true;
         }
     }
 
-    std::shared_mutex dummy; // Used just to satisfy the requirement, not needed
-    uniqueLockT ulock( dummy );
-
-    if( m_qim->width() != nx || m_qim->height() != ny )
+    if( metadata )
     {
+        applyImageMetadata( *metadata, generation );
     }
 
-    bool resized = false;
-
-    m_nz = nz;
-    m_foundation->emit_nzUpdated( m_nz );
-
-    if( nx != m_nx || ny != m_ny )
-    {
-        m_nx = nx;
-        m_ny = ny;
-        mtxL_postSetImsize( ulock );
-
-        resized = true;
+    if( displayedFrame )
+    { // mutex scope
+        uniqueLockT lock( displayMutex );
+        mtxL_postRecolor( lock );
+        lock.unlock();
+        sharedLockT postChangeLock( displayMutex );
+        mtxL_postChangeImdata( postChangeLock );
     }
 
-    m_fpsEst = fpsEst;
-    updateRollingTransportStats( nx, ny, compressedBytes, sourceBytesPerPixel, hasImagePayload );
-    m_imageTime = imageTime;
-    m_imageNo = imageNo;
-    m_saturated = saturated;
-    m_minImageData = minim;
-    m_maxImageData = maxim;
-    m_minScaleData = minsc;
-    m_maxScaleData = maxsc;
+    if( resized )
+    {
+        zoomLevel( 1 );
+    }
 
-    bool sendQueuedMinScale{ false };
-    float nextMinScale{ 0 };
-    bool sendQueuedMaxScale{ false };
-    float nextMaxScale{ 0 };
+    if( metadata || displayedFrame )
+    {
+        updateFPS();
+    }
+    m_foundation->emit_ImageNeeded();
+}
+
+void rtimvClientBase::applyImageMetadata( const remote_rtimv::Image &image, uint64_t generation )
+{
+    m_nz = std::max( image.nz(), 1u );
+    m_fpsEst = image.fps();
+    m_imageTime = image.atime();
+    m_imageNo = image.no();
+    m_saturated = image.saturated();
+    m_minImageData = image.min_image_data();
+    m_maxImageData = image.max_image_data();
 
     { // mutex scope
-        std::lock_guard<std::mutex> asyncLock( m_asyncRpcMutex );
+        std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
+        const auto canApply = [revision = image.state_revision(), generation]( const scaleAcknowledgment &ack )
+        { return ack.m_generation != generation || revision >= ack.m_revision; };
 
-        const auto scaleMatched = []( float a, float b )
+        if( canApply( m_minScaleAcknowledgment ) )
         {
-            const float norm = std::max( std::fabs( a ), std::fabs( b ) );
-            const float tol = 1e-5f * std::max( 1.0f, norm );
-            return std::fabs( a - b ) <= tol;
-        };
-
-        if( m_setMinScaleAwaitImage )
-        {
-            if( !scaleMatched( m_minScaleData, m_setMinScalePrevAtSend ) ||
-                scaleMatched( m_minScaleData, m_setMinScaleInflight ) )
-            {
-                m_setMinScaleAwaitImage = false;
-                if( m_setMinScaleQueued && !m_setMinScalePending && !m_shuttingDown )
-                {
-                    sendQueuedMinScale = true;
-                    nextMinScale = m_setMinScaleDesired;
-                    m_setMinScaleQueued = false;
-                }
-            }
+            m_minScaleData = image.min_scale_data();
         }
-
-        if( m_setMaxScaleAwaitImage )
+        if( canApply( m_maxScaleAcknowledgment ) )
         {
-            if( !scaleMatched( m_maxScaleData, m_setMaxScalePrevAtSend ) ||
-                scaleMatched( m_maxScaleData, m_setMaxScaleInflight ) )
-            {
-                m_setMaxScaleAwaitImage = false;
-                if( m_setMaxScaleQueued && !m_setMaxScalePending && !m_shuttingDown )
-                {
-                    sendQueuedMaxScale = true;
-                    nextMaxScale = m_setMaxScaleDesired;
-                    m_setMaxScaleQueued = false;
-                }
-            }
+            m_maxScaleData = image.max_scale_data();
         }
     }
 
-    m_colorbar = rtimv::grpc2colorbar( colorbar );
-    m_colormode = rtimv::grpc2colormode( colormode );
-    m_stretch = rtimv::grpc2stretch( stretch );
+    m_colorbar = rtimv::grpc2colorbar( image.colorbar() );
+    m_colormode = rtimv::grpc2colormode( image.colormode() );
+    m_stretch = rtimv::grpc2stretch( image.colorstretch() );
 
-    m_autoScale = autoScale;
-
-    m_subtractDark = subtractDark;
-    m_applyMask = applyMask;
-    m_applySatMask = applySatMask;
-    rtimv::hpFilter hp = rtimv::grpc2hpFilter( hpFilter );
+    m_autoScale = image.autoscale();
+    m_subtractDark = image.subtract_dark();
+    m_applyMask = image.apply_mask();
+    m_applySatMask = image.apply_sat_mask();
+    const auto hp = rtimv::grpc2hpFilter( image.hp_filter() );
     if( hp != static_cast<rtimv::hpFilter>( -1 ) )
     {
         m_hpFilter = hp;
     }
-    m_hpfFW = hpfFW;
-    m_applyHPFilter = applyHPFilter;
-    rtimv::lpFilter lp = rtimv::grpc2lpFilter( lpFilter );
+    m_hpfFW = image.hpf_fw();
+    m_applyHPFilter = image.apply_hp_filter();
+    const auto lp = rtimv::grpc2lpFilter( image.lp_filter() );
     if( lp != static_cast<rtimv::lpFilter>( -1 ) )
     {
         m_lpFilter = lp;
     }
-    m_lpfFW = lpfFW;
-    m_applyLPFilter = applyLPFilter;
-    m_applyMTF = applyMTF;
-    m_statsBox = statsBox;
-    m_statsBox_i0 = statsBox_i0;
-    m_statsBox_i1 = statsBox_i1;
-    m_statsBox_j0 = statsBox_j0;
-    m_statsBox_j1 = statsBox_j1;
-    m_statsBox_min = statsBox_min;
-    m_statsBox_max = statsBox_max;
-    m_statsBox_mean = statsBox_mean;
-    m_statsBox_median = statsBox_median;
-    m_colorBox_i0 = colorBox_i0;
-    m_colorBox_i1 = colorBox_i1;
-    m_colorBox_j0 = colorBox_j0;
-    m_colorBox_j1 = colorBox_j1;
-    m_colorBox_min = colorBox_min;
-    m_colorBox_max = colorBox_max;
-    bool imageTimeoutChanged = false;
-    if( m_imageTimeout != imageTimeout )
-    {
-        m_imageTimeout = imageTimeout;
-        imageTimeoutChanged = true;
-    }
+    m_lpfFW = image.lpf_fw();
+    m_applyLPFilter = image.apply_lp_filter();
+    m_applyMTF = image.apply_mtf();
 
-    m_quality = quality;
-    if( m_cubeDir != cubeDir )
+    m_statsBox = image.stats_box();
+    m_statsBox_i0 = image.stats_box_i0();
+    m_statsBox_i1 = image.stats_box_i1();
+    m_statsBox_j0 = image.stats_box_j0();
+    m_statsBox_j1 = image.stats_box_j1();
+    m_statsBox_min = image.stats_box_min();
+    m_statsBox_max = image.stats_box_max();
+    m_statsBox_mean = image.stats_box_mean();
+    m_statsBox_median = image.stats_box_median();
+    m_colorBox_i0 = image.color_box_i0();
+    m_colorBox_i1 = image.color_box_i1();
+    m_colorBox_j0 = image.color_box_j0();
+    m_colorBox_j1 = image.color_box_j1();
+    m_colorBox_min = image.color_box_min();
+    m_colorBox_max = image.color_box_max();
+
+    const bool imageTimeoutChanged = m_imageTimeout != image.image_timeout();
+    m_imageTimeout = image.image_timeout();
+    m_quality = image.quality();
+    const bool cubeDirChanged = m_cubeDir != image.cube_dir();
+    m_cubeDir = image.cube_dir();
+    receiveImageState( image );
+
+    m_foundation->emit_nzUpdated( m_nz );
+    if( cubeDirChanged )
     {
-        m_cubeDir = cubeDir;
         m_foundation->emit_cubeDirUpdated( m_cubeDir );
     }
 
-    receiveGlobalStats( grpcImage );
+    receiveGlobalStats( image );
 
     m_foundation->emit_statsBoxUpdated( m_statsBox_i0,
                                         m_statsBox_i1,
@@ -1759,49 +1715,13 @@ void rtimvClientBase::ImageReceived()
                                         m_statsBox_mean,
                                         m_statsBox_median,
                                         m_statsBox );
-
     m_foundation->emit_colorBoxUpdated(
-        m_colorBox_i0, m_colorBox_i1, m_colorBox_j0, m_colorBox_j1, m_colorBox_min, m_colorBox_max, colorBox );
-
-    if( hasImagePayload )
-    {
-        receiveImageState( grpcImage );
-        mtxL_postRecolor( ulock );
-
-        ulock.unlock();
-        sharedLockT slock( dummy );
-        mtxL_postChangeImdata( slock );
-    }
-    else
-    {
-        ulock.unlock();
-    }
-
-    if( resized && hasImagePayload )
-    {
-        // Always switch to zoom 1 after a resize occurs
-        zoomLevel( 1 );
-    }
+        m_colorBox_i0, m_colorBox_i1, m_colorBox_j0, m_colorBox_j1, m_colorBox_min, m_colorBox_max, image.color_box() );
 
     if( imageTimeoutChanged )
     {
         setCurrImageTimeout();
     }
-
-    updateFPS();
-
-    if( sendQueuedMinScale )
-    {
-        minScaleData( nextMinScale );
-    }
-
-    if( sendQueuedMaxScale )
-    {
-        maxScaleData( nextMaxScale );
-    }
-
-    // We always go on and get the next one
-    m_foundation->emit_ImageNeeded();
 }
 
 void rtimvClientBase::Ping_callback( grpc::Status status )
@@ -1926,7 +1846,15 @@ void rtimvClientBase::ImagePlease_callback( uint64_t requestId,
             }
             else if( state && state->m_reply.status() == remote_rtimv::IMAGE_STATUS_TIMEOUT )
             {
-                action = 3;
+                if( state->m_reply.state_revision() > 0 )
+                {
+                    action = 0;
+                    m_completedImageReplies.push_back( std::move( state->m_reply ) );
+                }
+                else
+                {
+                    action = 2;
+                }
             }
             else if( state && state->m_reply.status() == remote_rtimv::IMAGE_STATUS_NOT_CONFIGURED )
             {
@@ -1999,12 +1927,7 @@ void rtimvClientBase::ImagePlease_callback( uint64_t requestId,
     }
     else if( action == 2 )
     {
-        // Deadline expired waiting on the server; retry without disconnect/reconfigure churn.
-        m_foundation->emit_ImageNeeded();
-    }
-    else if( action == 3 )
-    {
-        // Replenish the credit window and keep waiting for the next fresh image/state update.
+        // Retry an expired request without reconnecting.
         m_foundation->emit_ImageNeeded();
     }
 
@@ -2273,99 +2196,61 @@ void rtimvClientBase::SetColorstretch_callback( grpc::Status status )
 
 void rtimvClientBase::SetMinScale_callback( grpc::Status status )
 {
-    beginGrpcCallbackActivity();
-    auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
-    std::unique_ptr<grpc::ClientContext> contextHolder;
-
-    bool queueNext{ false };
-    float nextValue{ 0 };
-
-    { // mutex scope
-        std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
-
-        if( !m_setMinScalePending )
-        {
-            std::cerr << formatBaseLogMessage( "bug: in SetMinScale_callback but setMinScalePending is false" ) << '\n';
-            return;
-        }
-
-        if( status.ok() )
-        {
-            m_setMinScaleAwaitImage = true;
-        }
-        else
-        {
-            queueNext = m_setMinScaleQueued && !m_shuttingDown;
-            nextValue = m_setMinScaleDesired;
-            m_setMinScaleQueued = false;
-        }
-
-        contextHolder.reset( m_SetMinScaleContext );
-        m_SetMinScaleContext = nullptr;
-        m_setMinScalePending = false;
-    }
-
-    m_asyncRpcCv.notify_all();
-
-    if( !status.ok() )
-    {
-        // Requests take the connection lock before the async lock, so report errors after releasing the async lock.
-        sharedLockT connLock( m_connectedMutex );
-        REPORT_SERVER_DISCONNECTED
-    }
-
-    if( queueNext && m_foundation != nullptr )
-    {
-        QTimer::singleShot( 0, m_foundation, [this, nextValue]() { minScaleData( nextValue ); } );
-    }
+    scaleWriteCompleted( false, std::move( status ) );
 }
 
 void rtimvClientBase::SetMaxScale_callback( grpc::Status status )
 {
+    scaleWriteCompleted( true, std::move( status ) );
+}
+
+void rtimvClientBase::scaleWriteCompleted( bool maximum, grpc::Status status )
+{
     beginGrpcCallbackActivity();
     auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
     std::unique_ptr<grpc::ClientContext> contextHolder;
-
-    bool queueNext{ false };
-    float nextValue{ 0 };
+    uint64_t generation;
+    bool queueNext;
 
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
 
-        if( !m_setMaxScalePending )
+        auto &pending = maximum ? m_setMaxScalePending : m_setMinScalePending;
+        auto &context = maximum ? m_SetMaxScaleContext : m_SetMinScaleContext;
+        if( !pending )
         {
-            std::cerr << formatBaseLogMessage( "bug: in SetMaxScale_callback but setMaxScalePending is false" ) << '\n';
+            std::cerr << formatBaseLogMessage( "scale write callback has no pending request" ) << '\n';
             return;
         }
 
+        generation = maximum ? m_setMaxScaleGeneration : m_setMinScaleGeneration;
         if( status.ok() )
         {
-            m_setMaxScaleAwaitImage = true;
-        }
-        else
-        {
-            queueNext = m_setMaxScaleQueued && !m_shuttingDown;
-            nextValue = m_setMaxScaleDesired;
-            m_setMaxScaleQueued = false;
+            const auto &reply = maximum ? m_setMaxScaleReply : m_setMinScaleReply;
+            auto &ack = maximum ? m_maxScaleAcknowledgment : m_minScaleAcknowledgment;
+            ack = { generation, reply.state_revision() };
         }
 
-        contextHolder.reset( m_SetMaxScaleContext );
-        m_SetMaxScaleContext = nullptr;
-        m_setMaxScalePending = false;
+        contextHolder.reset( context );
+        context = nullptr;
+        pending = false;
+        queueNext = ( maximum ? m_setMaxScaleQueued : m_setMinScaleQueued ) && !m_shuttingDown;
     }
 
     m_asyncRpcCv.notify_all();
 
-    if( !status.ok() )
+    if( !status.ok() && !m_shuttingDown )
     {
-        // Requests take the connection lock before the async lock, so report errors after releasing the async lock.
         sharedLockT connLock( m_connectedMutex );
-        REPORT_SERVER_DISCONNECTED
+        if( m_connections == generation )
+        {
+            REPORT_SERVER_DISCONNECTED
+        }
     }
 
-    if( queueNext && m_foundation != nullptr )
+    if( queueNext )
     {
-        QTimer::singleShot( 0, m_foundation, [this, nextValue]() { maxScaleData( nextValue ); } );
+        QMetaObject::invokeMethod( m_foundation, "ScaleWritesReady", Qt::QueuedConnection );
     }
 }
 
@@ -4038,47 +3923,63 @@ rtimv::stretch rtimvClientBase::stretch()
     return m_stretch;
 }
 
-void rtimvClientBase::minScaleData( float md )
+void rtimvClientBase::queueScaleWrite( bool maximum, float value )
 {
     SHARED_CONN_LOCK
 
     std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
+    auto &desired = maximum ? m_setMaxScaleDesired : m_setMinScaleDesired;
+    auto &queued = maximum ? m_setMaxScaleQueued : m_setMinScaleQueued;
+    desired = value;
+    queued = true;
+    mtxL_dispatchScaleWrite( maximum );
+}
 
-    if( m_shuttingDown )
+void rtimvClientBase::ScaleWritesReady()
+{
+    SHARED_CONN_LOCK
+
+    std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
+    mtxL_dispatchScaleWrite( false );
+    mtxL_dispatchScaleWrite( true );
+}
+
+void rtimvClientBase::mtxL_dispatchScaleWrite( bool maximum )
+{
+    auto &pending = maximum ? m_setMaxScalePending : m_setMinScalePending;
+    auto &queued = maximum ? m_setMaxScaleQueued : m_setMinScaleQueued;
+    if( m_shuttingDown || pending || !queued )
     {
         return;
     }
 
-    m_setMinScaleDesired = md;
-    m_minScaleData = md;
+    auto &context = maximum ? m_SetMaxScaleContext : m_SetMinScaleContext;
+    auto &request = maximum ? m_setMaxScaleRequest : m_setMinScaleRequest;
+    auto &reply = maximum ? m_setMaxScaleReply : m_setMinScaleReply;
+    auto &generation = maximum ? m_setMaxScaleGeneration : m_setMinScaleGeneration;
+    request.set_value( maximum ? m_setMaxScaleDesired : m_setMinScaleDesired );
+    reply.Clear();
+    context = new grpc::ClientContext;
+    context->set_deadline( std::chrono::system_clock::now() + std::chrono::milliseconds( 2000 ) );
+    generation = m_connections;
+    pending = true;
+    queued = false;
 
-    if( m_setMinScalePending || m_setMinScaleAwaitImage )
+    if( maximum )
     {
-        m_setMinScaleQueued = true;
-        return;
+        stub_->async()->SetMaxScale(
+            context, &request, &reply, [this]( grpc::Status status ) { SetMaxScale_callback( std::move( status ) ); } );
     }
-
-    if( m_SetMinScaleContext )
+    else
     {
-        std::cerr << formatBaseLogMessage( std::format(
-                         "bug: in minScaleData but SetMinScaleContext is allocated {} {}", __FILE__, __LINE__ ) )
-                  << '\n';
-        return;
+        stub_->async()->SetMinScale(
+            context, &request, &reply, [this]( grpc::Status status ) { SetMinScale_callback( std::move( status ) ); } );
     }
+}
 
-    m_setMinScaleRequest.set_value( m_setMinScaleDesired );
-    m_setMinScaleInflight = m_setMinScaleDesired;
-    m_setMinScalePrevAtSend = m_minScaleData;
-
-    m_SetMinScaleContext = new grpc::ClientContext;
-    m_SetMinScaleContext->set_deadline( std::chrono::system_clock::now() + std::chrono::milliseconds( 2000 ) );
-
-    m_setMinScalePending = true;
-
-    stub_->async()->SetMinScale( m_SetMinScaleContext,
-                                 &m_setMinScaleRequest,
-                                 &m_setMinScaleReply,
-                                 [this]( grpc::Status status ) { this->SetMinScale_callback( status ); } );
+void rtimvClientBase::minScaleData( float md )
+{
+    queueScaleWrite( false, md );
 }
 
 float rtimvClientBase::minScaleData()
@@ -4088,45 +3989,7 @@ float rtimvClientBase::minScaleData()
 
 void rtimvClientBase::maxScaleData( float md )
 {
-    SHARED_CONN_LOCK
-
-    std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
-
-    if( m_shuttingDown )
-    {
-        return;
-    }
-
-    m_setMaxScaleDesired = md;
-    m_maxScaleData = md;
-
-    if( m_setMaxScalePending || m_setMaxScaleAwaitImage )
-    {
-        m_setMaxScaleQueued = true;
-        return;
-    }
-
-    if( m_SetMaxScaleContext )
-    {
-        std::cerr << formatBaseLogMessage( std::format(
-                         "bug: in maxScaleData but SetMaxScaleContext is allocated {} {}", __FILE__, __LINE__ ) )
-                  << '\n';
-        return;
-    }
-
-    m_setMaxScaleRequest.set_value( m_setMaxScaleDesired );
-    m_setMaxScaleInflight = m_setMaxScaleDesired;
-    m_setMaxScalePrevAtSend = m_maxScaleData;
-
-    m_SetMaxScaleContext = new grpc::ClientContext;
-    m_SetMaxScaleContext->set_deadline( std::chrono::system_clock::now() + std::chrono::milliseconds( 2000 ) );
-
-    m_setMaxScalePending = true;
-
-    stub_->async()->SetMaxScale( m_SetMaxScaleContext,
-                                 &m_setMaxScaleRequest,
-                                 &m_setMaxScaleReply,
-                                 [this]( grpc::Status status ) { this->SetMaxScale_callback( status ); } );
+    queueScaleWrite( true, md );
 }
 
 float rtimvClientBase::maxScaleData()

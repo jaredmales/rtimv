@@ -64,6 +64,7 @@ Follow these code style and documentation rules exactly.
 - Treat `Image` as the authoritative state sync payload for frequently changing backend state.
 - When practical, include configuration/state fields in `Image` so clients can refresh passively on each `ImagePlease` response.
 - Prefer updating local cached client state from received `Image` fields instead of immediately mirroring local writes after set-RPC calls.
+- Order image metadata by session state revision independently of JPEG frame serials. A scale write acknowledges the first applicable state revision, and older snapshots must not overwrite that scale.
 
 12) Doxygen Named Section Ordering
 - For classes that expose configuration via member data + accessors, keep named sections split into:

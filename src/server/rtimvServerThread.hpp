@@ -63,6 +63,9 @@ class rtimvServerThread : public QThread, public rtimvBase
     /// Monotonic serial assigned to each newly renderable response state.
     std::atomic<uint64_t> m_responseSerial{ 0 };
 
+    /// Orders metadata snapshots and scale writes on the image owner thread.
+    uint64_t m_stateRevision{ 0 };
+
     /// True while a queued pending-image service pass is already scheduled.
     std::atomic<bool> m_servicePendingScheduled{ false };
 
@@ -177,6 +180,11 @@ class rtimvServerThread : public QThread, public rtimvBase
     bool readPixel( uint32_t x,  /**< [in] Column in the image. */
                     uint32_t y,  /**< [in] Row in the image. */
                     float &value /**< [out] Calibrated value when the pixel is available. */
+    );
+
+    /// Apply a scale limit and return the session revision acknowledging it.
+    uint64_t setScaleLimit( bool maximum, /**< [in] True to set the upper limit, false for the lower limit. */
+                            float limit   /**< [in] Requested display scale limit. */
     );
 
     /// Return the current JPEG quality.

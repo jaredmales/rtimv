@@ -209,6 +209,8 @@ message ScaleRequest
 
 message ScaleResponse
 {
+    // Session state revision at which the server applied the write. Zero denotes a legacy server.
+    uint64 state_revision = 1;
 }
 
 message ImageTimeoutRequest
@@ -498,6 +500,9 @@ message Image
 
     // Server's scheduled cube playback rate, including the speed multiplier. Zero when paused.
     float cube_playback_fps = 213;
+
+    // Monotonic session revision of this metadata snapshot, including replies without JPEG data.
+    uint64 state_revision = 214;
 }
 
 message GlobalStatsRequest

@@ -845,9 +845,7 @@ ServerUnaryReactor *rtimvServer::SetMinScale( CallbackServerContext *context,
     return dispatchImageRpc( context,
                              [request, reply]( rtimvServerThread *imageTh )
                              {
-                                 static_cast<void>( reply );
-
-                                 imageTh->minScaleData( request->value() );
+                                 reply->set_state_revision( imageTh->setScaleLimit( false, request->value() ) );
 
                                  return Status::OK;
                              } );
@@ -860,9 +858,7 @@ ServerUnaryReactor *rtimvServer::SetMaxScale( CallbackServerContext *context,
     return dispatchImageRpc( context,
                              [request, reply]( rtimvServerThread *imageTh )
                              {
-                                 static_cast<void>( reply );
-
-                                 imageTh->maxScaleData( request->value() );
+                                 reply->set_state_revision( imageTh->setScaleLimit( true, request->value() ) );
 
                                  return Status::OK;
                              } );

@@ -206,6 +206,9 @@ struct rtimvBaseObject : public QObject
     /// Forward a completed global-statistics RPC while its owner is alive.
     void GlobalStatsReceived();
 
+    /// Forward queued scale writes while the owning client is alive.
+    void ScaleWritesReady();
+
     /// Forward image unavailability while the owning client is alive.
     void GlobalStatsUnavailable( qulonglong generation /**< [in] connection generation reporting unavailable data */ );
 

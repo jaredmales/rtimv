@@ -149,16 +149,18 @@ class rtimvServer : public QObject, public mx::app::application, public remote_r
                      ) override;
 
     /// Set the lower display scale limit.
-    ServerUnaryReactor *SetMinScale( CallbackServerContext *context,            /**< [in] gRPC request context. */
-                                     const remote_rtimv::ScaleRequest *request, /**< [in] New lower limit. */
-                                     remote_rtimv::ScaleResponse *reply         /**< [out] Empty response. */
-                                     ) override;
+    ServerUnaryReactor *
+    SetMinScale( CallbackServerContext *context,            /**< [in] gRPC request context. */
+                 const remote_rtimv::ScaleRequest *request, /**< [in] New lower limit. */
+                 remote_rtimv::ScaleResponse *reply         /**< [out] Revision acknowledging the lower limit. */
+                 ) override;
 
     /// Set the upper display scale limit.
-    ServerUnaryReactor *SetMaxScale( CallbackServerContext *context,            /**< [in] gRPC request context. */
-                                     const remote_rtimv::ScaleRequest *request, /**< [in] New upper limit. */
-                                     remote_rtimv::ScaleResponse *reply         /**< [out] Empty response. */
-                                     ) override;
+    ServerUnaryReactor *
+    SetMaxScale( CallbackServerContext *context,            /**< [in] gRPC request context. */
+                 const remote_rtimv::ScaleRequest *request, /**< [in] New upper limit. */
+                 remote_rtimv::ScaleResponse *reply         /**< [out] Revision acknowledging the upper limit. */
+                 ) override;
 
     /// Set the interval used to poll for new frames.
     ServerUnaryReactor *

@@ -301,6 +301,25 @@ bool rtimvServerThread::readPixel( uint32_t x, uint32_t y, float &value )
     return true;
 }
 
+uint64_t rtimvServerThread::setScaleLimit( bool maximum, float limit )
+{
+    assert( QThread::currentThread() == thread() );
+    if( limit == ( maximum ? maxScaleData() : minScaleData() ) )
+    {
+        return ++m_stateRevision;
+    }
+    if( maximum )
+    {
+        maxScaleData( limit );
+    }
+    else
+    {
+        minScaleData( limit );
+    }
+    mtxUL_recolor();
+    return ++m_stateRevision;
+}
+
 int rtimvServerThread::quality()
 {
     return m_quality.load( std::memory_order_relaxed );
@@ -459,9 +478,6 @@ void rtimvServerThread::prunePendingImageRequests( double timeoutSeconds )
             continue;
         }
 
-        std::string *image = new std::string;
-        request->m_reply->set_allocated_image( image );
-
         if( connected() )
         {
             request->m_reply->set_status( remote_rtimv::IMAGE_STATUS_TIMEOUT );
@@ -587,6 +603,7 @@ void rtimvServerThread::populateImageReply( remote_rtimv::Image *reply )
     }
 
     const auto state = imageState();
+    reply->set_state_revision( ++m_stateRevision );
     for( const auto &source : state.m_sources )
     {
         auto *sourceReply = reply->add_image_sources();

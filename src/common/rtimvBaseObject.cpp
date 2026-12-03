@@ -255,6 +255,16 @@ void rtimvBaseObject::GlobalStatsReceived()
 #endif
 }
 
+void rtimvBaseObject::ScaleWritesReady()
+{
+#ifdef RTIMV_GRPC
+    if( m_parent )
+    {
+        m_parent->ScaleWritesReady();
+    }
+#endif
+}
+
 void rtimvBaseObject::GlobalStatsUnavailable( qulonglong generation )
 {
 #ifdef RTIMV_GRPC

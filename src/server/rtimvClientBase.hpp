@@ -284,8 +284,14 @@ class rtimvClientBase : public mx::app::application
     /// Completed ImagePlease replies waiting to be applied on the Qt side.
     std::deque<remote_rtimv::Image> m_completedImageReplies;
 
-    /// Monotonic serial of the newest Image reply already applied to the client state.
+    /// Monotonic serial of the newest JPEG frame consumed by the viewer.
     uint64_t m_lastAppliedResponseSerial{ 0 };
+
+    /// Monotonic server revision of the metadata already applied for this connection.
+    uint64_t m_lastAppliedStateRevision{ 0 };
+
+    /// Most recent metadata serial when connected to a server without state revisions.
+    uint64_t m_lastAppliedLegacySerial{ 0 };
 
     /// Backoff delay for ImagePlease retries when no new image data is available, ms.
     int m_imageRetryBackoffMs{ 500 };
@@ -460,14 +466,8 @@ class rtimvClientBase : public mx::app::application
     /// Current desired minimum scale value.
     float m_setMinScaleDesired{ 0 };
 
-    /// In-flight minimum scale value.
-    float m_setMinScaleInflight{ 0 };
-
-    /// Last observed minimum scale at SetMinScale send time.
-    float m_setMinScalePrevAtSend{ 0 };
-
-    /// True while waiting for ImagePlease to reflect the in-flight minimum scale update.
-    bool m_setMinScaleAwaitImage{ false };
+    /// Connection generation that owns the in-flight minimum-scale RPC.
+    uint64_t m_setMinScaleGeneration{ 0 };
 
     /// Request payload for SetMaxScale.
     remote_rtimv::ScaleRequest m_setMaxScaleRequest;
@@ -484,14 +484,22 @@ class rtimvClientBase : public mx::app::application
     /// Current desired maximum scale value.
     float m_setMaxScaleDesired{ 0 };
 
-    /// In-flight maximum scale value.
-    float m_setMaxScaleInflight{ 0 };
+    /// Connection generation that owns the in-flight maximum-scale RPC.
+    uint64_t m_setMaxScaleGeneration{ 0 };
 
-    /// Last observed maximum scale at SetMaxScale send time.
-    float m_setMaxScalePrevAtSend{ 0 };
+    /// Revision acknowledged by the server and the connection generation it belongs to.
+    struct scaleAcknowledgment
+    {
+        uint64_t m_generation{ 0 }; ///< Connection on which the write was acknowledged.
 
-    /// True while waiting for ImagePlease to reflect the in-flight maximum scale update.
-    bool m_setMaxScaleAwaitImage{ false };
+        uint64_t m_revision{ 0 }; ///< First eligible metadata revision, or zero for a legacy server.
+    };
+
+    /// Last acknowledged minimum-scale write, guarded by m_asyncRpcMutex.
+    scaleAcknowledgment m_minScaleAcknowledgment;
+
+    /// Last acknowledged maximum-scale write, guarded by m_asyncRpcMutex.
+    scaleAcknowledgment m_maxScaleAcknowledgment;
 
     /// Contexts for fire-and-forget empty-response unary RPCs.
     std::vector<grpc::ClientContext *> m_emptyRpcContexts;
@@ -542,10 +550,31 @@ class rtimvClientBase : public mx::app::application
     /// Process a received image
     void ImageReceived();
 
-    /// Cache source and cube metadata from a successfully decoded frame on the UI thread.
-    void receiveImageState( const remote_rtimv::Image &image /**< [in] Reply containing the displayed frame. */ );
+    /// Cache source and cube metadata from an accepted reply on the UI thread.
+    void receiveImageState( const remote_rtimv::Image &image /**< [in] Authoritative image-state snapshot. */ );
+
+    /// Dispatch the latest queued scale limits while the client is connected.
+    void ScaleWritesReady();
 
   protected:
+    /// Apply the latest authoritative image metadata without changing the displayed pixels.
+    void applyImageMetadata( const remote_rtimv::Image &image, /**< [in] Snapshot selected by the reply revision. */
+                             uint64_t generation               /**< [in] Connection that supplied the snapshot. */
+    );
+
+    /// Queue an endpoint value and send it immediately if no write to that endpoint is in flight.
+    void queueScaleWrite( bool maximum, /**< [in] True for the upper scale endpoint. */
+                          float value   /**< [in] Desired scale endpoint. */
+    );
+
+    /// Send one queued endpoint write with m_connectedMutex and m_asyncRpcMutex held.
+    void mtxL_dispatchScaleWrite( bool maximum /**< [in] True for the upper scale endpoint. */ );
+
+    /// Clear transport bookkeeping, record the acknowledgement, and queue any further writes.
+    void scaleWriteCompleted( bool maximum,       /**< [in] True for the upper scale endpoint. */
+                              grpc::Status status /**< [in] Transport completion status. */
+    );
+
     /// Send the queued color-mode change with m_connectedMutex and m_asyncRpcMutex held.
     void mtxL_dispatchColorModeRequest();
 
