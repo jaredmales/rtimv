@@ -22,10 +22,37 @@ Each item lists the commit that fixes it.
 
 ## Performance follow-up
 
-Both items are open.
+- **Unchanged FITS directory frames** (`2c34bc7`). Polling reports a frame update only when it loads a plane. This avoids rerunning calibration, statistics, recoloring, and JPEG encoding while paused. Regression coverage checks repeated polling and resuming playback. [Directory refresh](../../src/common/images/fitsDirectory.cpp) · [Regression test](../../tests/common/rtimvFitsDimensions_test.cpp)
+- **JPEG encoding and recolor writes**. The alternatives were benchmarked in isolation. Production changes are still open. [Server render](../../src/server/rtimvServerThread.cpp) · [Recolor loop](../../src/common/rtimvBase.cpp)
 
-- An unchanged directory containing multiple FITS files reports a new image every poll. Report an update only when a frame is loaded or changes. This also avoids rerunning calibration, statistics, recoloring, and JPEG encoding while paused. [Directory refresh](../../src/common/images/fitsDirectory.cpp)
-- JPEG encoding runs on the shared Qt event loop while the calibration lock is held. Benchmark immutable frame snapshots with bounded encoding workers, and measure scanline writes in place of per-pixel `QImage::setPixel` calls. [Server render](../../src/server/rtimvServerThread.cpp) · [Recolor loop](../../src/common/rtimvBase.cpp)
+### Recolor writes
+
+Two runs on an Intel Core i9-12900HK with Qt 6.10.2 and GCC 15.2 (`-O3`) used 35 timed passes per method and case after warmup. Both methods used the same synthetic indexed images, Jet palette, and stretch functions. They produced identical pixel indices, palettes, and display masks, including at an odd width with row padding. The timings cover recoloring and the saturation overlay.
+
+| Frame | Stretch | Median `setPixel` (ms) | Median `scanLine` (ms) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| 513 × 511 | Flat with saturation | 1.42–1.49 | 0.19–0.20 | 7.4× |
+| 1024 × 1024 | Linear | 7.38–7.45 | 2.12–2.15 | 3.5× |
+| 1024 × 1024 | Linear with saturation | 7.87 | 2.49–2.50 | 3.2× |
+| 1024 × 1024 | Log with saturation | 18.78–18.91 | 12.74–12.86 | 1.5× |
+| 2048 × 2048 | Linear with saturation | 32.24–32.30 | 9.87–9.93 | 3.3× |
+| 2048 × 2048 | Log with saturation | 76.33–76.64 | 51.97–51.98 | 1.5× |
+
+### JPEG encoding
+
+On the same system, two runs used 30 timed batches per case after warmup. The harness compared inline Qt JPEG encoding under a per-stream lock with taking a shallow `QImage` snapshot under that lock and encoding it on a bounded `QThreadPool`. Each simulated stream submitted one frame per burst. Batch time includes dispatch, encoding to a `QBuffer`, copying the payload, and posting completion back to the Qt event loop. All configurations produced byte-identical JPEGs.
+
+| Frame and JPEG quality | Streams | Inline median (ms) | 1 worker (ms) | 2 workers (ms) | 4 workers (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1024 × 1024, quality 50 | 1 | 2.30–2.32 | 2.45–2.46 | | |
+| 2048 × 2048, quality 50 | 1 | 9.43–9.98 | 9.88–9.98 | | |
+| 1024 × 1024, quality 50 | 4 | 9.68–9.80 | 9.84–9.95 | 5.34–5.40 | 2.91–2.93 |
+| 2048 × 2048, quality 50 | 4 | 41.29–41.70 | 40.51–40.69 | 21.21–21.27 | 10.98–11.03 |
+| 2048 × 2048, quality 85, higher noise | 4 | 79.63–80.12 | 79.14–79.47 | 40.86–41.10 | 21.30–21.43 |
+
+A 1 ms Qt timer measured event-loop responsiveness. For four 2048 × 2048 streams at quality 50, the 95th percentile of the longest gap per batch was 42.9–43.5 ms inline, 1.9 ms with one worker, 1.8–1.9 ms with two, and 1.3–3.8 ms with four. In a separate snapshot test, the first write to a shared image triggered a copy and left the snapshot intact. Median copy time was 0.036 ms at 1024 × 1024 and 0.142–0.147 ms at 2048 × 2048.
+
+These measurements use synthetic frames. Recolor timings exclude calibration and adaptive mask calculations. JPEG timings exclude gRPC, SSH, and sustained live image updates, leaving end-to-end throughput and worker sizing open.
 
 ## Baseline validation
 
