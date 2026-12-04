@@ -329,7 +329,7 @@ int fitsDirectory::update()
         return RTIMVIMAGE_IMUPDATE;
     }
 
-    return m_fileList.size() > 1 ? RTIMVIMAGE_IMUPDATE : RTIMVIMAGE_NOUPDATE;
+    return RTIMVIMAGE_NOUPDATE;
 }
 
 void fitsDirectory::detach()

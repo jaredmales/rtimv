@@ -140,9 +140,16 @@ int main( int argc,   /**< [in] Command-line argument count. */
         directory.imageKey( fixtures.filePath( "valid/" ).toStdString() );
         require( directory.update() == RTIMVIMAGE_IMUPDATE && directory.valid() && directory.pixel( 5 ) == 6,
                  "directory did not load the first plane of its first FITS file" );
+        require( directory.update() == RTIMVIMAGE_NOUPDATE, "multi-file directory reported an unchanged first frame" );
         directory.imageNo( 1 );
-        require( directory.update() == RTIMVIMAGE_IMUPDATE && directory.pixel( 5 ) == 6,
+        require( directory.update() == RTIMVIMAGE_IMUPDATE && directory.imageNo() == 1 && directory.pixel( 5 ) == 6,
                  "directory did not load its two-dimensional FITS file" );
+        directory.imageNo( 1 );
+        require( directory.update() == RTIMVIMAGE_NOUPDATE && directory.update() == RTIMVIMAGE_NOUPDATE,
+                 "paused directory reported an unchanged frame" );
+        directory.incImageNo();
+        require( directory.update() == RTIMVIMAGE_IMUPDATE && directory.imageNo() == 0,
+                 "directory did not load a new frame after a pause" );
 
         fitsDirectory unsupported( &access );
         unsupported.imageKey( fixtures.filePath( "invalid/" ).toStdString() );
