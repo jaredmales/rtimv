@@ -15,8 +15,8 @@
 #include "pixaccess.hpp"
 
 /// Directory of FITS files interface
-/** This image class reads FITS files from the directory provided in the image key, cycling through them.
- * The directory is monitored for updates and automatically reloaded.
+/** Each FITS file in the directory is a plane. The selected plane index is retained when the directory or
+ * its displayed file changes, and clamped to the last plane if the directory shrinks.
  */
 struct fitsDirectory : public rtimvImage
 {
@@ -31,8 +31,11 @@ struct fitsDirectory : public rtimvImage
 
     bool m_reported{ false }; ///< Switch to provide reporting errors only once.
 
-    std::filesystem::file_time_type m_lastWriteTime; /**< The last write time of the directory.
-                                                          Used for tracking changes.*/
+    /// Directory modification time captured before the last successful scan.
+    std::filesystem::file_time_type m_lastDirectoryWriteTime;
+
+    /// File modification time captured before the displayed plane was read.
+    std::filesystem::file_time_type m_lastPlaneWriteTime;
 
     int m_imageTimeout{ 1000 }; ///< The timeout for checking for shared memory file existence.
 
@@ -53,7 +56,8 @@ struct fitsDirectory : public rtimvImage
 
     QTimer m_timer; ///< When this times out we check for a new image.
 
-    bool m_imageFound{ false };   ///< Flag denoting whether or not the image exists at the path.
+    bool m_imageFound{ false }; ///< The directory is attached and a plane is available.
+
     bool m_imageUpdated{ false }; ///< Flag denoting whether the image update has been reported on a call to update().
 
     int m_fps_counter{ 0 };
@@ -122,10 +126,7 @@ struct fitsDirectory : public rtimvImage
      *  Specifies that should playback should be on when a
      *  FITS directory is opened
      */
-    virtual bool defaultCubeMode()
-    {
-        return true;
-    }
+    virtual bool defaultCubeMode();
 
     /// Get the current image in the cube.
     /**
@@ -167,9 +168,11 @@ struct fitsDirectory : public rtimvImage
     double imageTime();
 
   public slots:
+    /// Retry loading the directory and its selected plane.
     void imageTimerout();
 
   signals:
+    /// Notify listeners after the directory connects and loads a plane.
     void connected();
 
   public:
@@ -180,12 +183,10 @@ struct fitsDirectory : public rtimvImage
      */
     int readImage( size_t imno /**< [in] Index into the ordered FITS file list. */ );
 
-    /// Attempt to open the FITS file and enter the connected state
-    /**
-     */
+    /// Load the directory and its selected plane, then enter the connected state.
     void imConnect();
 
-    /// Function called by timer expiration.  Points to latest image and updates the FPS.
+    /// Refresh a changed directory or displayed file, or load the requested plane.
     int update();
 
     /// Cleanup image memory and enter the disconnected state.
@@ -208,10 +209,8 @@ struct fitsDirectory : public rtimvImage
     float m_fpsEst{ 0 }; ///< The current f.p.s. estimate.
 
   public:
-    float fpsEst()
-    {
-        return m_fpsEst;
-    }
+    /// Get the estimated frame rate.
+    float fpsEst();
 
     /// Update the f.p.s. estimate for this source.
     void update_fps();
@@ -219,6 +218,7 @@ struct fitsDirectory : public rtimvImage
     float ( *pixget )( void *, size_t ){ nullptr }; ///< Pointer to a function to extract the image data as a float.
 
   public:
+    /// Read a pixel from the displayed plane.
     float pixel( size_t n /**< [in] Linear index in the current frame. */ );
 
     /// Get the native source bytes per pixel.
@@ -226,6 +226,13 @@ struct fitsDirectory : public rtimvImage
 
     /// Report the dimensions and path of the displayed FITS frame.
     std::vector<std::string> info();
+
+  private:
+    /// Scan the directory and load the plane at the current index, clamping if necessary.
+    bool reloadDirectory( std::filesystem::file_time_type writeTime /**< [in] Directory modification time. */ );
+
+    /// Read the plane and record its file modification time on success.
+    int readImageFile( const std::string &path /**< [in] Path to the FITS file. */ );
 };
 
 #endif // rtimv_fitsDirectory_hpp

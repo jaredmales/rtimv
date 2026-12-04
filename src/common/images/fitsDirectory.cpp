@@ -19,6 +19,11 @@ fitsDirectory::fitsDirectory( std::mutex *mut ) : rtimvImage( mut )
 
 int fitsDirectory::imageKey( const std::string &sn )
 {
+    if( m_dirPath != sn )
+    {
+        m_imageNo = 0;
+        m_nextImageNo = 0;
+    }
     m_dirPath = sn;
 
     imageTimerout();
@@ -83,6 +88,11 @@ uint32_t fitsDirectory::nz()
     return m_fileList.size();
 }
 
+bool fitsDirectory::defaultCubeMode()
+{
+    return true;
+}
+
 uint32_t fitsDirectory::imageNo()
 {
     return m_imageNo;
@@ -130,17 +140,27 @@ int fitsDirectory::readImage( size_t imno )
     if( imno >= m_fileList.size() )
         return -1;
 
+    return readImageFile( m_fileList[imno] );
+}
+
+int fitsDirectory::readImageFile( const std::string &path )
+{
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( path, error );
+    if( error )
+        return -1;
+
     /// The cfitsio data structure
     fitsfile *fptr{ nullptr };
 
     int fstatus = 0;
 
-    fits_open_file( &fptr, m_fileList[imno].c_str(), READONLY, &fstatus );
+    fits_open_file( &fptr, path.c_str(), READONLY, &fstatus );
 
     if( fstatus )
     {
         if( !m_reported )
-            std::cerr << "rtimv: " << m_fileList[imno] << " not found.\n";
+            std::cerr << "rtimv: " << path << " not found.\n";
         m_reported = true;
         return -1;
     }
@@ -153,7 +173,7 @@ int fitsDirectory::readImage( size_t imno )
     if( fstatus )
     {
         if( !m_reported )
-            std::cerr << "rtimv: error getting number of axes in file " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: error getting number of axes in file " << path << "\n";
         m_reported = true;
 
         fstatus = 0;
@@ -168,7 +188,7 @@ int fitsDirectory::readImage( size_t imno )
     if( fstatus )
     {
         if( !m_reported )
-            std::cerr << "rtimv: error getting data type in file " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: error getting data type in file " << path << "\n";
         m_reported = true;
 
         fstatus = 0;
@@ -182,7 +202,7 @@ int fitsDirectory::readImage( size_t imno )
     if( typeSize == 0 )
     {
         if( !m_reported )
-            std::cerr << "rtimv: unsupported data type in file " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: unsupported data type in file " << path << "\n";
         m_reported = true;
 
         fstatus = 0;
@@ -194,7 +214,7 @@ int fitsDirectory::readImage( size_t imno )
     if( dimensions.m_pixelCount == 0 )
     {
         if( !m_reported )
-            std::cerr << "rtimv: error getting dimensions in file " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: error getting dimensions in file " << path << "\n";
         m_reported = true;
 
         fstatus = 0;
@@ -231,7 +251,7 @@ int fitsDirectory::readImage( size_t imno )
     if( fstatus )
     {
         if( !m_reported )
-            std::cerr << "rtimv: error reading data from " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: error reading data from " << path << "\n";
         m_reported = true;
 
         fstatus = 0;
@@ -246,7 +266,7 @@ int fitsDirectory::readImage( size_t imno )
     if( fstatus )
     {
         if( !m_reported )
-            std::cerr << "rtimv: error closing file " << m_fileList[imno] << "\n";
+            std::cerr << "rtimv: error closing file " << path << "\n";
         m_reported = true;
 
         return -1;
@@ -261,43 +281,56 @@ int fitsDirectory::readImage( size_t imno )
     m_ny = static_cast<uint32_t>( dimensions.m_lastPixel[1] );
     m_typeSize = typeSize;
     pixget = getPixPointer<IMAGESTRUCT_FLOAT>();
+    m_lastPlaneWriteTime = writeTime;
 
     return 0;
 }
 
-void fitsDirectory::imConnect()
+bool fitsDirectory::reloadDirectory( std::filesystem::file_time_type writeTime )
 {
-    m_imageFound = 0;
-    m_imageUpdated = false;
-
     std::error_code error;
-    const auto writeTime = std::filesystem::last_write_time( m_dirPath, error );
-    if( error )
-    {
-        return;
-    }
-
     const auto directory = std::filesystem::absolute( m_dirPath, error );
-    mx::error_t errc = mx::ioutils::getFileNames( m_fileList, error ? m_dirPath : directory.string(), "", "", ".fits" );
+    std::vector<std::string> files;
+    mx::error_t errc = mx::ioutils::getFileNames( files, error ? m_dirPath : directory.string(), "", "", ".fits" );
 
     if( errc != mx::error_t::noerror )
     {
         mx::error_report<mx::verbose::vvv>( errc );
-        return;
+        return false;
     }
 
-    if( m_fileList.size() == 0 )
+    if( files.empty() )
+    {
+        return false;
+    }
+
+    const auto lastPlane = files.size() - 1;
+    const auto plane = std::min<size_t>( m_imageNo, lastPlane );
+    if( readImageFile( files[plane] ) < 0 )
+    {
+        return false;
+    }
+
+    m_fileList = std::move( files );
+    m_imageNo = plane;
+    m_nextImageNo = std::min<size_t>( m_nextImageNo, lastPlane );
+    m_lastDirectoryWriteTime = writeTime;
+    return true;
+}
+
+void fitsDirectory::imConnect()
+{
+    m_imageFound = false;
+    m_imageUpdated = false;
+
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time( m_dirPath, error );
+    if( error || !reloadDirectory( writeTime ) )
     {
         return;
     }
 
-    m_imageNo = 0;
-    m_nextImageNo = 0;
-
-    m_imageFound = 1;
-
-    m_lastWriteTime = writeTime;
-
+    m_imageFound = true;
     emit connected();
 }
 
@@ -306,37 +339,58 @@ int fitsDirectory::update()
     if( !m_imageFound )
         return RTIMVIMAGE_NOUPDATE;
 
-    std::error_code error;
-    const auto writeTime = std::filesystem::last_write_time( m_dirPath, error );
-    if( error || m_lastWriteTime != writeTime )
+    if( !m_imageUpdated )
     {
-        // Handle change in directory, but this could be a lot smarter than just starting over
-        detach();
-        return RTIMVIMAGE_NOUPDATE;
-    }
-
-    if( !m_imageUpdated || m_nextImageNo != m_imageNo )
-    {
-        if( readImage( m_nextImageNo ) < 0 )
-        {
-            // this likely means we need to re-read the directory list
-            detach();
-            return RTIMVIMAGE_NOUPDATE;
-        }
-
-        m_imageNo = m_nextImageNo;
         m_imageUpdated = true;
         return RTIMVIMAGE_IMUPDATE;
     }
 
-    return RTIMVIMAGE_NOUPDATE;
+    std::error_code error;
+    const auto directoryWriteTime = std::filesystem::last_write_time( m_dirPath, error );
+    if( error )
+    {
+        detach();
+        return RTIMVIMAGE_NOUPDATE;
+    }
+
+    if( m_lastDirectoryWriteTime != directoryWriteTime )
+    {
+        if( !reloadDirectory( directoryWriteTime ) )
+        {
+            detach();
+            return RTIMVIMAGE_NOUPDATE;
+        }
+        return RTIMVIMAGE_IMUPDATE;
+    }
+
+    const auto planeWriteTime = std::filesystem::last_write_time( m_fileList[m_imageNo], error );
+    if( error )
+    {
+        detach();
+        return RTIMVIMAGE_NOUPDATE;
+    }
+
+    const bool planeChanged = m_lastPlaneWriteTime != planeWriteTime;
+    if( !planeChanged && m_nextImageNo == m_imageNo )
+        return RTIMVIMAGE_NOUPDATE;
+
+    // As with a single-file cube, refresh the displayed plane before applying any queued step.
+    const auto plane = planeChanged ? m_imageNo : m_nextImageNo;
+    if( readImage( plane ) < 0 )
+    {
+        detach();
+        return RTIMVIMAGE_NOUPDATE;
+    }
+
+    m_imageNo = plane;
+    return RTIMVIMAGE_IMUPDATE;
 }
 
 void fitsDirectory::detach()
 {
     m_data.reset();
 
-    m_imageFound = 0;
+    m_imageFound = false;
 
     // Start checking for the file
     m_timer.start( m_imageTimeout );
@@ -350,6 +404,11 @@ bool fitsDirectory::valid()
         return true;
 
     return false;
+}
+
+float fitsDirectory::fpsEst()
+{
+    return m_fpsEst;
 }
 
 void fitsDirectory::update_fps()
