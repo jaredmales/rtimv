@@ -68,4 +68,12 @@ This comparison uses the asynchronous encoder in both configurations. It include
 
 ## Baseline validation
 
-The Qt 6 build succeeded. Two full CTest runs with loopback networking each passed 20 of 21 tests. The first run aborted in `rtimvColorBox_clientGui`, which passed six isolated reruns. The second aborted in `rtimvGlobalStats_clientStartupGui`. Both core dumps show `grpc_cq_internal_unref` during client test teardown with gRPC 1.51.1. The underlying cause is open.
+The Qt 6 build succeeded. Two full CTest runs with loopback networking each passed 20 of 21 tests. The first run aborted in `rtimvColorBox_clientGui`, which passed six isolated reruns. The second aborted in `rtimvGlobalStats_clientStartupGui`. Both core dumps show `grpc_cq_internal_unref` during client test teardown with gRPC 1.51.1. See [gRPC client shutdown](#grpc-client-shutdown).
+
+## gRPC client shutdown
+
+An `ImagePlease` callback finished its tracked work while the gRPC callback closure still owned the request's `ClientContext`. The context kept a shared reference to the channel. Viewer teardown could release the stub before gRPC dropped the closure, leaving the polling thread to destroy the last channel reference. In the captured trace, channel destruction called `ReleaseCallbackAlternativeCQ` on that queue's own `nexting_thread`. The thread tried to join itself, destroyed the queue, then returned to polling it. The next queue release hit the assertion. [gRPC context ownership](https://github.com/grpc/grpc/blob/v1.51.1/src/cpp/client/client_context.cc#L114-L120) · [gRPC callback cleanup](https://github.com/grpc/grpc/blob/v1.51.1/include/grpcpp/support/callback_common.h#L103-L118) · [gRPC polling queue teardown](https://github.com/grpc/grpc/blob/v1.51.1/src/cpp/common/completion_queue_cc.cc#L50-L114)
+
+The fix (`ceb2b73`) transfers each context into its tracked callback so context destruction completes before client shutdown can release the stub. This covers images, connection and image-name RPCs, info, ages, and global statistics. The regression retains a completed request after callback return and checks that it has released its context. [Client callback](../../src/server/rtimvClientBase.cpp) · [Regression test](../../tests/client/rtimvClientBase_async_race_test.cpp)
+
+On gRPC 1.51.1, the trace detected queue destruction on a polling thread in two of six GUI test runs before the fix, including one run that aborted. After the fix, all 15 traced GUI runs passed with zero such events. All 23 CTest tests also passed.
