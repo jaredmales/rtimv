@@ -69,6 +69,18 @@ if(NOT (Protobuf_FOUND AND GRPCPP_FOUND))
     return()
 endif()
 
+add_executable(rtimvServerJpegTest server/rtimvServerJpeg_test.cpp
+                                   ${CMAKE_SOURCE_DIR}/src/server/rtimvJpegEncoder.cpp
+                                   ${CMAKE_SOURCE_DIR}/src/server/rtimvServerThread.cpp
+                                   ${CMAKE_BINARY_DIR}/proto/rtimv.pb.cc)
+add_dependencies(rtimvServerJpegTest rtimvServer)
+target_include_directories(rtimvServerJpegTest PRIVATE ${CMAKE_SOURCE_DIR}/src/common
+                                                     ${CMAKE_SOURCE_DIR}/src/server
+                                                     ${CMAKE_BINARY_DIR}/proto)
+target_link_libraries(rtimvServerJpegTest PRIVATE commonlib rtimv-shared protobuf::libprotobuf PkgConfig::GRPCPP)
+add_test(NAME rtimvServerJpeg COMMAND rtimvServerJpegTest)
+set_tests_properties(rtimvServerJpeg PROPERTIES TIMEOUT 10)
+
 add_library(rtimvClientBaseTestSupport STATIC
             ${CMAKE_SOURCE_DIR}/src/server/rtimvClientBase.cpp
             ${CMAKE_SOURCE_DIR}/src/common/rtimvBaseObject.cpp

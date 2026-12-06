@@ -37,6 +37,7 @@ Follow these code style and documentation rules exactly.
 - Avoid passing mutex pointers through UI classes unless unavoidable.
 - In `rtimvClientBase`, never acquire `m_connectedMutex` while holding `m_asyncRpcMutex`; release RPC bookkeeping locks before reporting connection errors.
 - In `rtimvServer`, run image reads, mutations, and reply metadata collection on the session's Qt owner thread. Track each queued RPC as active through its gRPC completion callback.
+- Capture JPEG pixels, quality, and reply metadata together on the image owner thread. Encode immutable snapshots on the shared pool, with one job per session, and publish results only on the owner thread.
 
 7) Header vs Source Placement
 - Keep non-trivial definitions out of headers.

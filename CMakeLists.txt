@@ -233,6 +233,7 @@ set(RTIMV_SERVER_SYSTEMD_UNIT_DIR "${_rtimv_default_systemd_unit_dir}" CACHE PAT
 
 add_executable(rtimvServer src/server/rtimvServer.cpp
                            src/server/rtimvServerThread.cpp
+                           src/server/rtimvJpegEncoder.cpp
                            src/server/rtimvServerMain.cpp
                            src/proto/rtimv.proto )
 

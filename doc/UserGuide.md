@@ -333,6 +333,7 @@ $ rtimvServer -c /path/to/rtimvServer.conf
 | `-c` | `--config` | `config` | string | A local config file. If `RTIMV_CONFIG_PATH` is set that path will be used, otherwise this must be the full path. |
 | `-p` | `--server.port` | `server.port` | int | Port the gRPC server listens on. |
 |  | `--server.address` | `server.address` | string | Host or interface address the gRPC server listens on. |
+|  | `--server.jpegThreads` | `server.jpegThreads` | int | Maximum simultaneous JPEG encodes across clients. Use `0` for the automatic limit of available CPUs minus one, clamped to 1–4. |
 |  | `--image.timeout` | `image.timeout` | real | Time to wait for a new image to be ready before timing out, in s. Default is 1 s. |
 |  | `--image.sleep` | `image.sleep` | int | Time to sleep while waiting for a new image, in ms. Default is 100 ms. |
 |  | `--client.sleep` | `client.sleep` | real | Time in seconds after which a thread with no requests will be put to sleep. Default is 10 s. |

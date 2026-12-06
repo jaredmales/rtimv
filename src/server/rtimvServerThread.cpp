@@ -5,12 +5,11 @@
  */
 
 #include "rtimvServerThread.hpp"
+#include "rtimvJpegEncoder.hpp"
 #include "rtimvLog.hpp"
 #include "rtimvColorGRPC.hpp"
 #include "rtimvFilterGRPC.hpp"
 
-#include <QBuffer>
-#include <QMetaObject>
 #include <algorithm>
 
 namespace
@@ -36,7 +35,10 @@ std::string image0OrUnknown( rtimvServerThread *imageTh )
 class rtimvServerThread::pendingImageReactor : public grpc::ServerUnaryReactor
 {
   public:
-    pendingImageReactor( rtimvServerThread *imageTh, std::shared_ptr<pendingImageRequest> request )
+    /// Keep the session active until gRPC completes the image request.
+    pendingImageReactor( rtimvServerThread *imageTh,                  /**< [in] Session serving the request. */
+                         std::shared_ptr<pendingImageRequest> request /**< [in] Request shared with the owner thread. */
+                         )
         : m_imageTh( imageTh ), m_request( std::move( request ) )
     {
         if( m_imageTh )
@@ -51,6 +53,7 @@ class rtimvServerThread::pendingImageReactor : public grpc::ServerUnaryReactor
     }
 
   private:
+    /// Release the gRPC reference to the session and destroy the reactor.
     void OnDone() override
     {
         if( m_request )
@@ -66,11 +69,16 @@ class rtimvServerThread::pendingImageReactor : public grpc::ServerUnaryReactor
         delete this;
     }
 
+    /// Mark the request cancelled and wake the owner thread to prune it.
     void OnCancel() override
     {
         if( m_request )
         {
             m_request->m_cancelled.store( true, std::memory_order_release );
+            if( m_imageTh )
+            {
+                m_imageTh->schedulePendingImageService();
+            }
         }
     }
 
@@ -100,9 +108,10 @@ rtimvServerThread::rtimvServerThread( const std::string &uri,
                                       int defaultQuality,
                                       const std::string &calledName,
                                       bool includeAppName,
+                                      rtimvJpegEncoder &jpegEncoder,
                                       QObject *parent )
     : QThread( parent ), m_uri( uri ), m_defaultQuality( defaultQuality ), m_calledName( calledName ),
-      m_includeAppName( includeAppName )
+      m_includeAppName( includeAppName ), m_jpegEncoder( jpegEncoder )
 {
     m_configPathCLBase_env = "RTIMV_CONFIG_PATH"; // Tells mx::application to look for this env var.
 
@@ -262,10 +271,10 @@ void rtimvServerThread::mtxL_postColormode( rtimv::colormode m, const sharedLock
     static_cast<void>( lock );
 }
 
-void rtimvServerThread::mtxL_render( remote_rtimv::Image &reply,
-                                     bool includeDisplayMask,
-                                     rtimv::maskColorMode mode,
-                                     const uniqueLockT &lock )
+void rtimvServerThread::mtxL_copyDisplayMask( remote_rtimv::Image &reply,
+                                              bool includeDisplayMask,
+                                              rtimv::maskColorMode mode,
+                                              const uniqueLockT &lock )
 {
     assert( lock.owns_lock() );
 
@@ -278,14 +287,6 @@ void rtimvServerThread::mtxL_render( remote_rtimv::Image &reply,
             reply.set_adaptive_mask_color( color.rgb() );
         }
     }
-
-    QByteArray renderedImage;
-    QBuffer buffer( &renderedImage );
-    buffer.open( QIODevice::WriteOnly );
-
-    m_qim->save( &buffer, "jpeg", m_quality.load( std::memory_order_relaxed ) );
-
-    reply.set_image( renderedImage.constData(), renderedImage.size() );
 }
 
 bool rtimvServerThread::readPixel( uint32_t x, uint32_t y, float &value )
@@ -502,29 +503,53 @@ void rtimvServerThread::servicePendingImageRequests()
 {
     assert( QThread::currentThread() == thread() );
     m_servicePendingScheduled.store( false, std::memory_order_relaxed );
+    serviceImageRequest( false );
+}
 
-    std::shared_ptr<pendingImageRequest> request;
-
+void rtimvServerThread::serviceImageRequest( bool encoderAvailable )
+{
+    assert( QThread::currentThread() == thread() );
+    if( encoderAvailable )
+    {
+        m_waitingForEncoder = false;
+    }
     prunePendingImageRequests( 0 );
+    if( m_encodingRequest || pendingImageRequests() == 0 )
+    {
+        return;
+    }
 
-    if( asleep() && pendingImageRequests() > 0 )
+    if( asleep() )
     {
         wakeup();
     }
 
     const bool hasImage = connected() && m_qim && !m_qim->isNull();
-    if( hasImage && !m_responseDirty.load( std::memory_order_relaxed ) )
+    if( hasImage && m_responseSerial.load( std::memory_order_relaxed ) == m_lastDeliveredSerial )
     {
         return;
     }
+    if( hasImage && !encoderAvailable )
+    {
+        if( !m_waitingForEncoder )
+        {
+            m_waitingForEncoder = true;
+            m_jpegEncoder.enqueue( this );
+        }
+        return;
+    }
 
+    std::shared_ptr<pendingImageRequest> request;
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_pendingImageMutex );
 
         if( !m_pendingImageRequests.empty() )
         {
             request = m_pendingImageRequests.front();
-            m_pendingImageRequests.pop_front();
+            if( !hasImage )
+            {
+                m_pendingImageRequests.pop_front();
+            }
         }
     }
 
@@ -541,8 +566,10 @@ void rtimvServerThread::servicePendingImageRequests()
 
     if( request->m_cancelled.load( std::memory_order_acquire ) )
     {
-        request->finish( grpc::Status::OK );
-
+        if( !hasImage )
+        {
+            request->finish( grpc::Status::OK );
+        }
         schedulePendingImageService();
         return;
     }
@@ -561,27 +588,53 @@ void rtimvServerThread::servicePendingImageRequests()
         return;
     }
 
-    const uint64_t deliverSerial = m_responseSerial.load( std::memory_order_relaxed );
-
-    if( request->m_reply != nullptr )
-    {
+    QImage snapshot;
+    { // mutex scope
         uniqueLockT lock( m_calMutex );
-        request->m_reply->set_status( remote_rtimv::IMAGE_STATUS_VALID );
-        request->m_reply->set_response_serial( deliverSerial );
-        populateImageReply( request->m_reply );
-        mtxL_render( *request->m_reply, request->m_includeDisplayMask, request->m_maskColorMode, lock );
+        snapshot = *m_qim;
+        m_encodingReply.set_status( remote_rtimv::IMAGE_STATUS_VALID );
+        m_encodingReply.set_response_serial( m_responseSerial.load( std::memory_order_relaxed ) );
+        populateImageReply( &m_encodingReply );
+        mtxL_copyDisplayMask( m_encodingReply, request->m_includeDisplayMask, request->m_maskColorMode, lock );
+    }
+    m_encodingRequest = std::move( request );
+    m_jpegEncoder.encode( this, std::move( snapshot ), m_encodingReply.quality() );
+}
+
+void rtimvServerThread::finishImageEncode( std::string jpeg, bool stopping )
+{
+    assert( QThread::currentThread() == thread() );
+    assert( m_encodingRequest );
+    auto request = std::move( m_encodingRequest );
+    { // mutex scope
+        std::lock_guard<std::mutex> lock( m_pendingImageMutex );
+        if( !m_pendingImageRequests.empty() && m_pendingImageRequests.front() == request )
+        {
+            m_pendingImageRequests.pop_front();
+        }
     }
 
-    request->finish( grpc::Status::OK );
-
-    if( m_responseSerial.load( std::memory_order_relaxed ) == deliverSerial )
+    if( !request->m_finished.load( std::memory_order_acquire ) && !request->m_done.load( std::memory_order_acquire ) )
     {
-        m_responseDirty.store( false, std::memory_order_relaxed );
+        if( !stopping && !request->m_cancelled.load( std::memory_order_acquire ) && request->m_reply )
+        {
+            if( jpeg.empty() )
+            {
+                request->m_reply->set_status( remote_rtimv::IMAGE_STATUS_NO_IMAGE );
+            }
+            else
+            {
+                m_lastDeliveredSerial = m_encodingReply.response_serial();
+                lastRequest( -1 );
+                m_encodingReply.set_image( std::move( jpeg ) );
+                request->m_reply->Swap( &m_encodingReply );
+            }
+        }
+        request->finish( stopping ? grpc::Status( grpc::UNAVAILABLE, "JPEG encoder is stopping" ) : grpc::Status::OK );
     }
 
-    lastRequest( -1 );
-
-    if( m_responseDirty.load( std::memory_order_relaxed ) && pendingImageRequests() > 0 )
+    m_encodingReply.Clear();
+    if( !stopping && pendingImageRequests() > 0 )
     {
         schedulePendingImageService();
     }
@@ -590,8 +643,6 @@ void rtimvServerThread::servicePendingImageRequests()
 void rtimvServerThread::markResponseDirty()
 {
     m_responseSerial.fetch_add( 1, std::memory_order_relaxed );
-    m_responseDirty.store( true, std::memory_order_relaxed );
-
     schedulePendingImageService();
 }
 

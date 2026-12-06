@@ -370,6 +370,7 @@ rtimvServer::rtimvServer( int argc, char **argv, QObject *Parent ) : QObject( Pa
         exit( 0 );
     }
 
+    m_jpegEncoder.setWorkerCount( m_jpegThreads );
     connect( this, SIGNAL( gotConfigure( const configSpec * ) ), this, SLOT( doConfigure( const configSpec * ) ) );
 
     m_serverThread = QThread::create( [this]() { startServer(); } );
@@ -406,6 +407,16 @@ void rtimvServer::setupConfig()
                 false,
                 "string",
                 "Host/interface address the grpc server listens on." );
+
+    config.add( "server.jpegThreads",
+                "",
+                "server.jpegThreads",
+                mx::app::argType::Required,
+                "server",
+                "jpegThreads",
+                false,
+                "int",
+                "Maximum simultaneous JPEG encodes. Zero selects up to four workers, leaving one CPU for other work." );
 
     config.add( "image.timeout",
                 "",
@@ -464,6 +475,11 @@ void rtimvServer::loadConfig()
 
     config( m_port, "server.port" );
     config( m_serverAddress, "server.address" );
+    config( m_jpegThreads, "server.jpegThreads" );
+    if( m_jpegThreads <= 0 )
+    {
+        m_jpegThreads = std::clamp( QThread::idealThreadCount() - 1, 1, 4 );
+    }
     config( m_waitTimeout, "image.timeout" );
     config( m_waitSleep, "image.sleep" );
     config( m_clientSleep, "client.sleep" );
@@ -524,12 +540,14 @@ void rtimvServer::loadConfig()
 
     std::cout << rtimv::formatLogMessage(
                      serverCtx,
-                     std::format( "effective config: server.address={} ({}) server.port={} ({}) image.timeout={} ({}) "
-                                  "image.sleep={} ({})",
+                     std::format( "effective config: server.address={} ({}) server.port={} ({}) server.jpegThreads={} "
+                                  "({}) image.timeout={} ({}) image.sleep={} ({})",
                                   m_serverAddress,
                                   configValueSource( config, "server.address" ),
                                   m_port,
                                   configValueSource( config, "server.port" ),
+                                  m_jpegThreads,
+                                  configValueSource( config, "server.jpegThreads" ),
                                   m_waitTimeout,
                                   configValueSource( config, "image.timeout" ),
                                   m_waitSleep,
@@ -1611,7 +1629,8 @@ void rtimvServer::doConfigure( const configSpec *cspec )
             return;
         }
 
-        auto session = std::make_unique<rtimvServerThread>( uri, argv, m_qualityDefault, m_calledName, m_logAppName );
+        auto session = std::make_unique<rtimvServerThread>(
+            uri, argv, m_qualityDefault, m_calledName, m_logAppName, m_jpegEncoder );
         m_clients.insert( clientT( uri, session.get() ) );
         imageTh = session.release();
         imageTh->rpcBegin();

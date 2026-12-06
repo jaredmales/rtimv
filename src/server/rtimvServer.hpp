@@ -30,6 +30,7 @@ using grpc::Status;
 
 #include <mx/app/application.hpp>
 
+#include "rtimvJpegEncoder.hpp"
 #include "rtimvServerThread.hpp"
 #include "rtimvColorGRPC.hpp"
 #include "rtimvFilterGRPC.hpp"
@@ -63,6 +64,8 @@ class rtimvServer : public QObject, public mx::app::application, public remote_r
                                           Default is 120 s.*/
 
     int m_qualityDefault{ 50 }; ///< Default JPEG quality for new image threads when no per-image value is configured.
+
+    int m_jpegThreads{ 0 }; ///< JPEG worker limit, with zero selecting the automatic default at startup.
 
     /// Shared rtimvBase-compatible startup defaults loaded from the server config.
     rtimvBase::startupConfig m_baseConfigDefaults;
@@ -115,6 +118,9 @@ class rtimvServer : public QObject, public mx::app::application, public remote_r
     typedef std::unordered_map<std::string, rtimvServerThread *>::value_type clientT;
     /// Client sessions registered for request dispatch and idle retirement.
     std::unordered_map<std::string, rtimvServerThread *> m_clients;
+
+    /// Shared JPEG pool, drained before the session registry is destroyed.
+    rtimvJpegEncoder m_jpegEncoder;
 
     /// Queue an RPC operation on the session's Qt thread and keep the session active until gRPC completes it.
     ServerUnaryReactor *dispatchImageRpc(

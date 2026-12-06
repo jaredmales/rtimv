@@ -10,7 +10,6 @@
 #include <grpcpp/grpcpp.h>
 
 #include <QThread>
-#include <QByteArray>
 
 #include <mx/app/application.hpp>
 #include <atomic>
@@ -24,9 +23,14 @@ using namespace mx::app;
 
 #define RTIMV_DEBUG_BREADCRUMB
 
+class rtimvJpegEncoder;
+
+/// Maintain the image and queued replies for one server client session.
 class rtimvServerThread : public QThread, public rtimvBase
 {
     Q_OBJECT
+
+    friend class rtimvJpegEncoder;
 
   protected:
     std::string m_uri; ///< The URI for this thread as a server client
@@ -51,17 +55,17 @@ class rtimvServerThread : public QThread, public rtimvBase
 
     std::atomic<int> m_configured{ 0 }; ///< 0 is unconfigured, 1 is configured, -1 is configuration error
 
-    std::atomic<uint32_t> m_activeRpc{ 0 }; ///< Number of active RPC handlers currently using this thread.
+    std::atomic<uint32_t> m_activeRpc{ 0 }; ///< Active RPCs and encodes that keep the session registered.
 
     std::string m_calledName{ "rtimvServer" }; ///< Program called-name used in standardized log prefixes.
 
     bool m_includeAppName{ true }; ///< True to include called-name in log prefixes.
 
-    /// True when a newer response than the last delivered reply is ready to send.
-    std::atomic<bool> m_responseDirty{ false };
-
     /// Monotonic serial assigned to each newly renderable response state.
     std::atomic<uint64_t> m_responseSerial{ 0 };
+
+    /// Serial of the last delivered JPEG, tracked on the image owner thread.
+    uint64_t m_lastDeliveredSerial{ 0 };
 
     /// Orders metadata snapshots and scale writes on the image owner thread.
     uint64_t m_stateRevision{ 0 };
@@ -100,8 +104,20 @@ class rtimvServerThread : public QThread, public rtimvBase
     /// Mutex guarding the pending ImagePlease queue.
     std::mutex m_pendingImageMutex;
 
-    /// FIFO queue of pending ImagePlease requests representing client-side credits.
+    /// FIFO image credits. The request being encoded remains eligible for cancellation and timeouts.
     std::deque<std::shared_ptr<pendingImageRequest>> m_pendingImageRequests;
+
+    /// Shared encoder, owned by the server and called on the image owner thread.
+    rtimvJpegEncoder &m_jpegEncoder;
+
+    /// True when the encoder has queued this session for capacity.
+    bool m_waitingForEncoder{ false };
+
+    /// Request reserved by the running encode, even if its RPC has already expired.
+    std::shared_ptr<pendingImageRequest> m_encodingRequest;
+
+    /// Metadata captured with the pixels, kept separate from the live gRPC reply during encoding.
+    remote_rtimv::Image m_encodingReply;
 
     /// Mark the current rendered response dirty and advance the response serial.
     void markResponseDirty();
@@ -109,15 +125,23 @@ class rtimvServerThread : public QThread, public rtimvBase
     /// Populate reply metadata from the current server-thread state.
     void populateImageReply( remote_rtimv::Image *reply /**< [in] reply payload to populate */ );
 
-    /// Encode the current JPEG and any requested display-mask data.
-    void mtxL_render( remote_rtimv::Image &reply, /**< [out] reply receiving the frame payloads */
-                      bool includeDisplayMask,    /**< [in] whether to include mask bits */
-                      rtimv::maskColorMode mode,  /**< [in] requested adaptive fill statistic */
-                      const uniqueLockT &lock     /**< [in] held exclusive calibration lock */
+    /// Copy display-mask data from the same frame as the JPEG snapshot.
+    void mtxL_copyDisplayMask( remote_rtimv::Image &reply, /**< [out] Reply receiving the mask payload. */
+                               bool includeDisplayMask,    /**< [in] Whether to include mask bits. */
+                               rtimv::maskColorMode mode,  /**< [in] Requested adaptive fill statistic. */
+                               const uniqueLockT &lock     /**< [in] Held exclusive calibration lock. */
     );
 
     /// Schedule queued servicing of pending image requests on the Qt side.
     void schedulePendingImageService();
+
+    /// Serve one request or wait for encoder capacity on the image owner thread.
+    void serviceImageRequest( bool encoderAvailable /**< [in] The encoder granted this session a slot. */ );
+
+    /// Deliver an encoded reply if its request is still live and release the session's encode slot.
+    void finishImageEncode( std::string jpeg, /**< [in] Encoded bytes or an empty result on failure. */
+                            bool stopping     /**< [in] The encoder is shutting down. */
+    );
 
   public:
     /// Construct a client image session and save its startup settings.
@@ -126,6 +150,7 @@ class rtimvServerThread : public QThread, public rtimvBase
                        int defaultQuality,            /**< [in] default JPEG quality when not configured per image */
                        const std::string &calledName, /**< [in] Program called-name for log prefixes. */
                        bool includeAppName,           /**< [in] True to include called-name in log prefixes. */
+                       rtimvJpegEncoder &jpegEncoder, /**< [in] Shared JPEG encoder for this server. */
                        QObject *parent = nullptr      /**< [in] [opt] the parent of this thread */
     );
 
@@ -205,13 +230,13 @@ class rtimvServerThread : public QThread, public rtimvBase
     /// Check whether the image timer is paused for idleness.
     bool asleep();
 
-    /// Increment active RPC counter.
+    /// Acquire a session lifetime reference for an RPC or encode.
     void rpcBegin();
 
-    /// Decrement active RPC counter.
+    /// Release a session lifetime reference held by an RPC or encode.
     void rpcEnd();
 
-    /// Get current active RPC count.
+    /// Get the number of outstanding RPC and encode lifetime references.
     uint32_t rpcActive();
 
     /// Queue one pending ImagePlease request for the next deliverable response.
