@@ -24,7 +24,7 @@ Each item lists the commit that fixes it.
 
 - **Unchanged FITS directory frames** (`2c34bc7`). Polling reports a frame update only when it loads a plane. This avoids rerunning calibration, statistics, recoloring, and JPEG encoding while paused. Regression coverage checks repeated polling and resuming playback. [Directory refresh](../../src/common/images/fitsDirectory.cpp) · [Regression test](../../tests/common/rtimvFitsDimensions_test.cpp)
 - **Scanline recolor writes** (`705e93b`). The shared recolor loop now writes indexed pixels and saturation highlights one scanline at a time. The regression test covers padded rows and checks that recoloring preserves earlier image snapshots. [Recolor loop](../../src/common/rtimvBase.cpp) · [Regression test](../../tests/common/rtimvBase_globalStats_test.cpp)
-- **JPEG encoding workers**. Worker snapshots were benchmarked in isolation. Production implementation and sustained load validation are still open. [Server render](../../src/server/rtimvServerThread.cpp)
+- **JPEG encoding workers** (`c7f0bd0`). The server captures pixels, quality, and reply metadata on the Qt owner thread and encodes each snapshot on a shared pool. One encode per session and a server-wide worker limit bound the number of snapshots. Sessions waiting for capacity retain only their pending requests. [Encoder](../../src/server/rtimvJpegEncoder.cpp) · [Server render](../../src/server/rtimvServerThread.cpp) · [Regression test](../../tests/server/rtimvServerJpeg_test.cpp)
 
 ### Recolor writes
 
@@ -53,7 +53,18 @@ On the same system, two runs used 30 timed batches per case after warmup. The ha
 
 A 1 ms Qt timer measured event-loop responsiveness. For four 2048 × 2048 streams at quality 50, the 95th percentile of the longest gap per batch was 42.9–43.5 ms inline, 1.9 ms with one worker, 1.8–1.9 ms with two, and 1.3–3.8 ms with four. In a separate snapshot test, the first write to a shared image triggered a copy and left the snapshot intact. Median copy time was 0.036 ms at 1024 × 1024 and 0.142–0.147 ms at 2048 × 2048.
 
-These measurements use synthetic frames. Recolor timings exclude calibration and adaptive mask calculations. JPEG timings exclude gRPC, SSH, and sustained live image updates, leaving end-to-end throughput and worker sizing open.
+These measurements use synthetic frames. Recolor timings exclude calibration and adaptive mask calculations. The JPEG harness excludes gRPC, SSH, and sustained live image updates.
+
+### Server loopback check
+
+Eight independent gRPC clients each requested 20 JPEGs from a separate synthetic 2048 × 2048 FITS source using the production server. Each client alternated quality 50 and 65 to request fresh encodes. Two runs per worker count delivered all 160 frames with matching quality and image metadata. The frame cycle includes the quality RPC and image request.
+
+| JPEG workers | Aggregate frames/s | 95th-percentile frame cycle (ms) |
+| --- | ---: | ---: |
+| 1 | 84–85 | 99–100 |
+| 4 | 272–286 | 32–35 |
+
+This comparison uses the asynchronous encoder in both configurations. It includes loopback gRPC traffic and uses static source pixels. Live-source throughput and SSH link limits still depend on the deployment.
 
 ## Baseline validation
 
