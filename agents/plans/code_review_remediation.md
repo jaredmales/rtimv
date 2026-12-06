@@ -23,7 +23,8 @@ Each item lists the commit that fixes it.
 ## Performance follow-up
 
 - **Unchanged FITS directory frames** (`2c34bc7`). Polling reports a frame update only when it loads a plane. This avoids rerunning calibration, statistics, recoloring, and JPEG encoding while paused. Regression coverage checks repeated polling and resuming playback. [Directory refresh](../../src/common/images/fitsDirectory.cpp) · [Regression test](../../tests/common/rtimvFitsDimensions_test.cpp)
-- **JPEG encoding and recolor writes**. The alternatives were benchmarked in isolation. Production changes are still open. [Server render](../../src/server/rtimvServerThread.cpp) · [Recolor loop](../../src/common/rtimvBase.cpp)
+- **Scanline recolor writes** (`705e93b`). The shared recolor loop now writes indexed pixels and saturation highlights one scanline at a time. The regression test covers padded rows and checks that recoloring preserves earlier image snapshots. [Recolor loop](../../src/common/rtimvBase.cpp) · [Regression test](../../tests/common/rtimvBase_globalStats_test.cpp)
+- **JPEG encoding workers**. Worker snapshots were benchmarked in isolation. Production implementation and sustained load validation are still open. [Server render](../../src/server/rtimvServerThread.cpp)
 
 ### Recolor writes
 
