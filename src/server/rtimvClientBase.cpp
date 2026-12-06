@@ -107,7 +107,7 @@ rtimvClientBase::~rtimvClientBase()
         std::unique_lock<std::mutex> lock( m_connectionRequestMutex );
         if( m_pendingConnectionRequest && m_connectionRpcPending )
         {
-            m_pendingConnectionRequest->m_context.TryCancel();
+            m_pendingConnectionRequest->m_context->TryCancel();
         }
         m_connectionRequestCv.wait( lock, [this]() { return !m_connectionRpcPending; } );
         m_pendingConnectionRequest.reset();
@@ -242,7 +242,7 @@ rtimvClientBase::~rtimvClientBase()
 
         if( m_pendingGlobalStats && m_globalStatsRpcPending )
         {
-            m_pendingGlobalStats->m_context.TryCancel();
+            m_pendingGlobalStats->m_context->TryCancel();
         }
 
         for( auto *context : m_emptyRpcContexts )
@@ -970,9 +970,9 @@ void rtimvClientBase::dispatchConnectionRequest( connectionPhase phase, uint32_t
     auto state = std::make_shared<connectionRequestState>();
     state->m_phase = phase;
     state->m_nameRequest.set_image( image );
-    state->m_context.set_deadline( std::chrono::system_clock::now() + ( phase == connectionPhase::configure
-                                                                            ? std::chrono::seconds( 10 )
-                                                                            : std::chrono::seconds( 2 ) ) );
+    state->m_context->set_deadline( std::chrono::system_clock::now() + ( phase == connectionPhase::configure
+                                                                             ? std::chrono::seconds( 10 )
+                                                                             : std::chrono::seconds( 2 ) ) );
 
     { // mutex scope
         uniqueLockT connLock( m_connectedMutex );
@@ -1055,11 +1055,11 @@ void rtimvClientBase::dispatchConnectionRequest( connectionPhase phase, uint32_t
     auto callback = [this, state]( grpc::Status status ) { connectionRequest_callback( state, status ); };
     if( phase == connectionPhase::configure )
     {
-        stub_->async()->Configure( &state->m_context, &state->m_configRequest, &state->m_configReply, callback );
+        stub_->async()->Configure( state->m_context.get(), &state->m_configRequest, &state->m_configReply, callback );
     }
     else
     {
-        stub_->async()->GetImageName( &state->m_context, &state->m_nameRequest, &state->m_nameReply, callback );
+        stub_->async()->GetImageName( state->m_context.get(), &state->m_nameRequest, &state->m_nameReply, callback );
     }
 }
 
@@ -1067,9 +1067,11 @@ void rtimvClientBase::connectionRequest_callback( std::shared_ptr<connectionRequ
 {
     beginGrpcCallbackActivity();
     auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
+    std::unique_ptr<grpc::ClientContext> contextHolder;
 
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_connectionRequestMutex );
+        contextHolder = std::move( state->m_context );
         state->m_status = status;
         m_connectionRpcPending = false;
         m_connectionRequestCv.notify_all();
@@ -1800,6 +1802,9 @@ void rtimvClientBase::ImagePlease_callback( uint64_t requestId,
 {
     beginGrpcCallbackActivity();
     auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
+    // The gRPC closure may retain the request after returning. Release its channel reference while
+    // the callback is still tracked so shutdown cannot drop the stub first.
+    std::unique_ptr<grpc::ClientContext> contextHolder;
 
     int action = -1;
     int retryMs = 0;
@@ -1813,6 +1818,10 @@ void rtimvClientBase::ImagePlease_callback( uint64_t requestId,
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_imageRequestMutex );
 
+        if( state )
+        {
+            contextHolder = std::move( state->m_context );
+        }
         auto requestIt = m_inflightImageRequests.find( requestId );
         if( requestIt == m_inflightImageRequests.end() )
         {
@@ -2538,6 +2547,7 @@ void rtimvClientBase::pollInfo()
             {
                 beginGrpcCallbackActivity();
                 auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
+                std::unique_ptr<grpc::ClientContext> contextHolder;
 
                 bool currentConnection;
                 { // mutex scope
@@ -2547,6 +2557,7 @@ void rtimvClientBase::pollInfo()
 
                 { // mutex scope
                     std::lock_guard<std::mutex> lock( m_infoMutex );
+                    contextHolder = std::move( agesToSend->m_context );
                     if( m_pendingAgesRequest == agesToSend )
                     {
                         m_pendingAgesRequest.reset();
@@ -2591,6 +2602,7 @@ void rtimvClientBase::pollInfo()
             {
                 beginGrpcCallbackActivity();
                 auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
+                std::unique_ptr<grpc::ClientContext> contextHolder;
 
                 bool currentConnection;
                 { // mutex scope
@@ -2600,6 +2612,7 @@ void rtimvClientBase::pollInfo()
 
                 { // mutex scope
                     std::lock_guard<std::mutex> lock( m_infoMutex );
+                    contextHolder = std::move( state->m_context );
                     if( m_pendingInfoRequests[n] == state )
                     {
                         m_pendingInfoRequests[n].reset();
@@ -3725,7 +3738,7 @@ void rtimvClientBase::dispatchGlobalStats()
         state->m_generation = m_connections;
         state->m_request.set_enabled( enabled );
         state->m_request.set_use_mask( useMask );
-        state->m_context.set_deadline( std::chrono::system_clock::now() + std::chrono::seconds( 2 ) );
+        state->m_context->set_deadline( std::chrono::system_clock::now() + std::chrono::seconds( 2 ) );
         m_pendingGlobalStats = state;
         m_globalStatsRpcPending = true;
         m_globalStatsSent = true;
@@ -3733,7 +3746,7 @@ void rtimvClientBase::dispatchGlobalStats()
         m_globalStatsLastMaskSent = useMask;
     }
 
-    stub_->async()->SetGlobalStats( &state->m_context,
+    stub_->async()->SetGlobalStats( state->m_context.get(),
                                     &state->m_request,
                                     &state->m_reply,
                                     [this, state]( grpc::Status status ) { globalStats_callback( state, status ); } );
@@ -3743,8 +3756,10 @@ void rtimvClientBase::globalStats_callback( std::shared_ptr<globalStatsRequestSt
 {
     beginGrpcCallbackActivity();
     auto callbackGuard = std::shared_ptr<void>( nullptr, [this]( void * ) { endGrpcCallbackActivity(); } );
+    std::unique_ptr<grpc::ClientContext> contextHolder;
     { // mutex scope
         std::lock_guard<std::mutex> lock( m_asyncRpcMutex );
+        contextHolder = std::move( state->m_context );
         state->m_status = status;
         m_globalStatsRpcPending = false;
     }

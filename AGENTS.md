@@ -100,6 +100,7 @@ Follow these code style and documentation rules exactly.
 - When backend state is authoritative, GUI dialogs/widgets should be display-only and poll/read backend values instead of running duplicate worker threads.
 - Prefer a single source of truth for computed values and synchronize via `Image` state where appropriate.
 - Keep client connection/configuration RPCs asynchronous with deadlines and tracked cancellation. Apply their results through owner-checked foundation slots, and drain transport callbacks during shutdown without waiting for queued Qt result processing.
+- Release each client RPC's `ClientContext` before leaving callback activity tracking. Keep transport contexts out of request state retained by gRPC after the callback returns or queued for Qt result processing.
 
 18) Scoped Block Comments
   - For any `{}` block used only to control lock/mutex lifetime, annotate the opening brace as:

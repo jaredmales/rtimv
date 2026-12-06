@@ -1,8 +1,5 @@
 /** \file rtimvClientBase_async_race_test.cpp
- * \brief Regression tests for ImagePlease async callback races in rtimvClientBase
- *
- * \author Jared R. Males (jaredmales@gmail.com)
- *
+ * \brief Regression tests for ImagePlease callback races and transport context lifetime.
  */
 
 #include <QCoreApplication>
@@ -10,6 +7,7 @@
 #include <cassert>
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <thread>
 
 #include "rtimvClientBase.hpp"
@@ -90,6 +88,10 @@ class ImmediateFailClient : public TestClientBase
                     requestId, state, grpc::Status( grpc::StatusCode::UNAVAILABLE, "simulated unavailable server" ) );
             } );
         callbackThread.join();
+        if( state->m_context )
+        {
+            throw std::runtime_error( "completed image request still owns its gRPC context" );
+        }
     }
 };
 
@@ -130,7 +132,10 @@ class NoImageRetryClient : public TestClientBase
     }
 };
 
-int main( int argc, char **argv )
+/// Exercise callback completion and client teardown on the Qt owner thread.
+int main( int argc,   /**< [in] Argument count. */
+          char **argv /**< [in] Qt command-line arguments. */
+)
 {
     QCoreApplication app( argc, argv );
     static_cast<void>( app );

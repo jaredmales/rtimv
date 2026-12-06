@@ -136,8 +136,8 @@ class rtimvClientBase : public mx::app::application
     /// Owned transport state retained until the Qt thread consumes the completed connection RPC.
     struct connectionRequestState
     {
-        /// Context kept alive through transport completion and canceled during shutdown.
-        grpc::ClientContext m_context;
+        /// Context transferred to the tracked callback at transport completion.
+        std::unique_ptr<grpc::ClientContext> m_context{ std::make_unique<grpc::ClientContext>() };
 
         /// Handshake operation performed by this request.
         connectionPhase m_phase;
@@ -225,7 +225,7 @@ class rtimvClientBase : public mx::app::application
     /// State for one in-flight ImagePlease RPC.
     struct imageRequestState
     {
-        std::unique_ptr<grpc::ClientContext> m_context; ///< RPC context kept alive until the callback completes.
+        std::unique_ptr<grpc::ClientContext> m_context; ///< Context transferred to the tracked callback at completion.
 
         remote_rtimv::ImageRequest m_request; ///< Request payload for this ImagePlease call.
 
@@ -303,7 +303,7 @@ class rtimvClientBase : public mx::app::application
     /// One asynchronous full-info request for an image slot.
     struct infoRequestState
     {
-        std::unique_ptr<grpc::ClientContext> m_context; ///< Context owned until the RPC completes.
+        std::unique_ptr<grpc::ClientContext> m_context; ///< Context transferred to the tracked callback at completion.
         remote_rtimv::InfoRequest m_request;            ///< Requested image slot.
         remote_rtimv::InfoResponse m_reply;             ///< Source-specific info strings.
         uint64_t m_connectionGeneration{ 0 };           ///< Connection generation at dispatch.
@@ -312,7 +312,7 @@ class rtimvClientBase : public mx::app::application
     /// One asynchronous age request covering all four image slots.
     struct agesRequestState
     {
-        std::unique_ptr<grpc::ClientContext> m_context; ///< Context owned until the RPC completes.
+        std::unique_ptr<grpc::ClientContext> m_context; ///< Context transferred to the tracked callback at completion.
         remote_rtimv::AgesRequest m_request;            ///< Empty age request.
         remote_rtimv::AgesResponse m_reply;             ///< Ages for each image slot.
         uint64_t m_connectionGeneration{ 0 };           ///< Connection generation at dispatch.
@@ -524,7 +524,7 @@ class rtimvClientBase : public mx::app::application
     /// Record entry into a gRPC callback so shutdown can wait for client-side callback work to finish.
     void beginGrpcCallbackActivity();
 
-    /// Record exit from a gRPC callback and wake shutdown waiters when the active count reaches zero.
+    /// Record callback exit after releasing any transport context and wake shutdown waiters.
     void endGrpcCallbackActivity();
 
     /// Launch the asynchronous Ping RPC used for transport RTT measurement.
@@ -1321,8 +1321,8 @@ class rtimvClientBase : public mx::app::application
     /// Transport-owned request state retained until its callback and queued result processing finish.
     struct globalStatsRequestState
     {
-        /// Deadline and cancellation for this request.
-        grpc::ClientContext m_context;
+        /// Context transferred to the tracked callback at transport completion.
+        std::unique_ptr<grpc::ClientContext> m_context{ std::make_unique<grpc::ClientContext>() };
 
         /// Requested mode, immutable while the RPC is outstanding.
         remote_rtimv::GlobalStatsRequest m_request;
