@@ -2800,10 +2800,12 @@ void rtimvBase::mtxL_recolorImpl()
 
     RTIMV_DEBUG_BREADCRUMB
 
-    if( !m_qim )
+    // Detach the image before writing so the scanlines are writable and backed by storage.
+    if( !m_qim || !m_qim->bits() )
     {
         return;
     }
+    assert( m_qim->format() == QImage::Format_Indexed8 );
 
     // The ordinary mask is in image coordinates. Saturation highlights retain display precedence.
     m_displayMask = m_applyMTF ? QBitArray{} : m_calibratedDisplayMask;
@@ -2832,41 +2834,33 @@ void rtimvBase::mtxL_recolorImpl()
 
     RTIMV_DEBUG_BREADCRUMB
 
+    const auto nanColor = static_cast<uchar>( m_nanColor );
     if( m_minScaleData == m_maxScaleData )
     {
-        float imval;
-        for( uint32_t i = 0; i < m_ny; ++i )
+        for( uint32_t y = 0; y < m_ny; ++y )
         {
-            for( uint32_t j = 0; j < m_nx; ++j )
+            auto *line = m_qim->scanLine( m_ny - y - 1 );
+            for( uint32_t x = 0; x < m_nx; ++x )
             {
-                imval = calPixel( j, i );
-                if( !std::isfinite( imval ) )
-                {
-                    m_qim->setPixel( j, m_ny - i - 1, m_nanColor );
-                    continue;
-                }
-
-                m_qim->setPixel( j, m_ny - i - 1, 0 );
+                line[x] = std::isfinite( calPixel( x, y ) ) ? 0 : nanColor;
             }
         }
     }
     else
     {
-        float imval;
-        for( uint32_t i = 0; i < m_ny; ++i )
+        for( uint32_t y = 0; y < m_ny; ++y )
         {
-            for( uint32_t j = 0; j < m_nx; ++j )
+            auto *line = m_qim->scanLine( m_ny - y - 1 );
+            for( uint32_t x = 0; x < m_nx; ++x )
             {
-                imval = calPixel( j, i );
-
+                const float imval = calPixel( x, y );
                 if( !std::isfinite( imval ) )
                 {
-                    m_qim->setPixel( j, m_ny - i - 1, m_nanColor );
+                    line[x] = nanColor;
                     continue;
                 }
 
-                int idxVal = _index( imval, m_minScaleData, m_maxScaleData, m_minColor, m_maxColor );
-                m_qim->setPixel( j, m_ny - i - 1, idxVal );
+                line[x] = static_cast<uchar>( _index( imval, m_minScaleData, m_maxScaleData, m_minColor, m_maxColor ) );
             }
         }
     }
@@ -2875,17 +2869,19 @@ void rtimvBase::mtxL_recolorImpl()
 
     if( m_applySatMask )
     {
-        for( uint32_t j = 0; j < m_ny; ++j )
+        const auto satColor = static_cast<uchar>( m_satColor );
+        for( uint32_t y = 0; y < m_ny; ++y )
         {
-            for( uint32_t i = 0; i < m_nx; ++i )
+            const uint32_t displayY = m_ny - y - 1;
+            auto *line = m_qim->scanLine( displayY );
+            for( uint32_t x = 0; x < m_nx; ++x )
             {
-                if( satPixel( i, j ) == 1 )
+                if( satPixel( x, y ) == 1 )
                 {
-                    const uint32_t y = m_ny - j - 1;
-                    m_qim->setPixel( i, y, m_satColor );
+                    line[x] = satColor;
                     if( !m_displayMask.isEmpty() )
                     {
-                        const size_t index = static_cast<size_t>( y ) * m_nx + i;
+                        const size_t index = static_cast<size_t>( displayY ) * m_nx + x;
                         m_displayMask.clearBit( static_cast<decltype( m_displayMask.size() )>( index ) );
                     }
                 }

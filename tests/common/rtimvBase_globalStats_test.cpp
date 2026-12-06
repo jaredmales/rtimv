@@ -1,10 +1,11 @@
 /** \file rtimvBase_globalStats_test.cpp
- * \brief Exercise statistics, adaptive mask colors, and input lifecycle through rtimvBase.
+ * \brief Exercise statistics, indexed rendering, and input lifecycle through rtimvBase.
  */
 
 #include <QCoreApplication>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -189,6 +190,12 @@ class TestBase : public rtimvBase
     /// Get the adaptive fill for the current rendered frame.
     QColor adaptiveMaskColor( rtimv::maskColorMode mode /**< [in] requested palette statistic */ );
 
+    /// Take a Qt snapshot of the current rendered image.
+    QImage renderedImage() const;
+
+    /// Get the mask bits for the current rendered image.
+    QBitArray displayMask() const;
+
   protected:
     /// Ignore GUI image allocation work in the backend test.
     void mtxL_postSetImsize( const uniqueLockT &lock /**< [in] held lock */ ) override;
@@ -239,6 +246,16 @@ QColor TestBase::adaptiveMaskColor( rtimv::maskColorMode mode )
 {
     sharedLockT lock( m_calMutex );
     return mtxL_calculateAdaptiveMaskColor( mode );
+}
+
+QImage TestBase::renderedImage() const
+{
+    return *m_qim;
+}
+
+QBitArray TestBase::displayMask() const
+{
+    return m_displayMask;
 }
 
 void TestBase::mtxL_postSetImsize( const uniqueLockT &lock )
@@ -544,6 +561,63 @@ void testAdaptiveMaskSampling()
              "an entirely masked frame produced an adaptive color" );
 }
 
+/// Compare every index of a two-row indexed image, in display order.
+void checkRecolorPixels( const QImage &image,                /**< [in] Rendered image. */
+                         const std::array<int, 10> &expected /**< [in] Expected top-down palette indices. */
+)
+{
+    require( image.format() == QImage::Format_Indexed8 && image.width() == 5 && image.height() == 2 &&
+                 image.bytesPerLine() > image.width(),
+             "recolor fixture did not produce a padded indexed image" );
+    for( int y = 0; y < image.height(); ++y )
+    {
+        for( int x = 0; x < image.width(); ++x )
+        {
+            require( image.pixelIndex( x, y ) == expected[y * image.width() + x], "wrong recolored pixel index" );
+        }
+    }
+}
+
+/// Verify padded rows, flat and stretched indices, saturation, and Qt's copy-on-write behavior.
+void testRecolorPixels()
+{
+    TestBase base;
+    auto &image = base.source( 0 );
+    auto &mask = base.source( 2 );
+    image.m_width = mask.m_width = 5;
+    image.m_height = mask.m_height = 2;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    image.m_pixels = { 10, 20, nan, 50, 1e31f, 0, 90, -inf, 40, 100 };
+    mask.m_pixels = { 1, 1, 1, 1, 0, 1, 0, 1, 1, 1 };
+    base.applyMask( true );
+    base.mtxUL_load_colorbar( rtimv::colorbar::grey, false );
+    base.stretch( rtimv::stretch::linear );
+    base.minScaleData( 0 );
+    base.maxScaleData( 100 );
+    base.mtxUL_recolor();
+
+    const auto linear = base.renderedImage();
+    const std::array<int, 10> linearIndices{ 0, 0, 254, 101, 253, 25, 51, 254, 127, 0 };
+    checkRecolorPixels( linear, linearIndices );
+    QBitArray expectedMask( 10 );
+    expectedMask.setBit( 1 );
+    expectedMask.setBit( 9 );
+    require( base.displayMask() == expectedMask, "ordinary mask bits were not in display order" );
+
+    base.applySatMask( true );
+    checkRecolorPixels( base.renderedImage(), { 0, 0, 254, 101, 253, 25, 51, 254, 127, 255 } );
+    expectedMask.clearBit( 9 );
+    require( base.displayMask() == expectedMask, "saturation did not take precedence over the ordinary mask" );
+
+    base.maxScaleData( 0 );
+    base.mtxUL_recolor();
+    const auto flat = base.renderedImage();
+    checkRecolorPixels( flat, { 0, 0, 254, 0, 0, 0, 0, 254, 0, 255 } );
+    require( flat.colorTable() == linear.colorTable(), "recolor changed the palette" );
+    checkRecolorPixels( linear, linearIndices );
+}
+
 } // namespace
 
 /// Run backend regression checks.
@@ -557,6 +631,7 @@ int main( int argc /**< [in] argument count */, char **argv /**< [in] arguments 
         testSelection();
         testProcessing();
         testAdaptiveMaskSampling();
+        testRecolorPixels();
     }
     catch( const std::exception &error )
     {
