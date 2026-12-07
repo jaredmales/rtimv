@@ -118,8 +118,8 @@ These options are available when Protobuf + gRPC are found (the same condition u
 - `RTIMV_SERVER_SYSTEMD_RESTART_SEC` (default: `2s`)  
   Value used for `RestartSec=`.
 
-- `RTIMV_SERVER_SYSTEMD_UNIT_DIR` (default: `${CMAKE_INSTALL_LIBDIR}/systemd/system`)  
-  Destination for the installed unit file.
+- `RTIMV_SERVER_SYSTEMD_UNIT_DIR` sets the destination for the installed unit file. CMake uses systemd's
+  `systemdsystemunitdir` from `pkg-config` when available and falls back to `${CMAKE_INSTALL_PREFIX}/lib/systemd/system`.
 
 ## Deploying `rtimvServer` with systemd
 
@@ -128,16 +128,13 @@ A typical build setup for `MagAO-X` is
 
 ```bash
 cmake -S . -B _build \
+  -DCMAKE_BUILD_TYPE=Release \
   -DRTIMV_SERVER_SYSTEMD_USER=xsup \
   -DRTIMV_SERVER_SYSTEMD_GROUP=xsup \
   -DRTIMV_SERVER_SYSTEMD_ARGS="-c rtimvServer.conf"
 cmake --build _build -j
 sudo cmake --install _build
 ```
-
-If the service should run as `xsup` instead of the default `rtimv` account, set both
-`RTIMV_SERVER_SYSTEMD_USER` and `RTIMV_SERVER_SYSTEMD_GROUP` as shown above so the generated
-unit matches the installed service account.
 
 Note: on Fedora 42 and Fedora 43 additionally specify
 `-DRTIMV_SERVER_SYSTEMD_UNIT_DIR=/usr/lib/systemd/system`
@@ -150,7 +147,7 @@ By default the installed unit references:
 EnvironmentFile=-/etc/default/rtimvServer
 ```
 
-Create that file and set variables as needed:
+Create that file and set variables as needed.  For MagAO-X that means:
 
 ```bash
 sudo tee /etc/default/rtimvServer >/dev/null <<'EOF'
@@ -167,12 +164,21 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rtimvServer
 ```
 
+After installing an update to a running server, reload the unit and restart the service to run the new binary.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart rtimvServer
+```
+
 ### 4. Check status and logs
 
 ```bash
 systemctl status rtimvServer
 journalctl -u rtimvServer -f
 ```
+
+If your account lacks access to the service journal, use `sudo journalctl -u rtimvServer -f`.
 
 ## Notes
 
