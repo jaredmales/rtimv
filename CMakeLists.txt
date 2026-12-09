@@ -15,6 +15,37 @@ project(rtimv LANGUAGES CXX
 include(GNUInstallDirs)
 include(CTest)
 
+############################################
+# Desktop entries (taskbar icons under Wayland)
+#
+# Under Wayland, Qt 5 can't pass the setWindowIcon() icon to the compositor;
+# KDE and GNOME instead look up a .desktop file named after the window's app
+# ID, which Qt sets to the executable name, and fall back to a generic icon
+# when there is none. Install one per GUI executable, pointing at the same
+# icon the main window uses. NoDisplay keeps them out of application menus.
+############################################
+
+if(UNIX AND NOT APPLE)
+    install(FILES res/icons/scamper_cutout_sq_64.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/64x64/apps
+            RENAME rtimv.png)
+endif()
+
+function(rtimv_install_desktop_entry target)
+    if(UNIX AND NOT APPLE)
+        set(_desktop_file ${CMAKE_CURRENT_BINARY_DIR}/${target}.desktop)
+        file(CONFIGURE OUTPUT ${_desktop_file} CONTENT
+"[Desktop Entry]
+Type=Application
+Name=${target}
+Exec=${target}
+Icon=rtimv
+NoDisplay=true
+")
+        install(FILES ${_desktop_file} DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    endif()
+endfunction()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -199,6 +230,7 @@ target_link_libraries(rtimv PRIVATE commonlib)
 target_link_libraries(rtimv PRIVATE rtimv-shared)
 
 install (TARGETS rtimv DESTINATION bin)
+rtimv_install_desktop_entry(rtimv)
 
 
 ############################################
@@ -316,5 +348,6 @@ if(Protobuf_FOUND AND GRPCPP_FOUND )
     target_link_libraries(rtimvClient PUBLIC PkgConfig::MXLIB)
 
     install (TARGETS rtimvClient DESTINATION bin)
+    rtimv_install_desktop_entry(rtimvClient)
 
 endif() #(Protobuf_FOUND AND GRPCPP_FOUND)
